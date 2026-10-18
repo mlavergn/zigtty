@@ -1,0 +1,19 @@
+.{
+    .name = .zigtty,
+    .description = "Pseudo-terminals, raw mode and remote terminals for Zig",
+    .version = "1.0.0",
+    .fingerprint = 0x18dae0642ef243bc,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "cli",
+    },
+    .dependencies = .{
+        .zigbuildx = .{
+            .url = "git+https://github.com/mlavergn/zigbuildx#main",
+            .hash = "zigbuildx-3.2.0-9koPhAfUAwC2g9G5m6ArB2K3m9fp_2nVc4VSmXFbgrJQ",
+        },
+    },
+}

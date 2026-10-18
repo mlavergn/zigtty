@@ -1,0 +1,790 @@
+const std = @import("std");
+const log = std.log.scoped(.zigtty_pty_posix);
+const mod = @import("module.zig");
+const builtin = @import("builtin");
+
+/// macOS's pseudo-terminal calls and requests, which `std.c` does not
+/// declare. macOS builds always link libc, so these resolve there.
+const Darwin = struct {
+    const Self = @This();
+
+    extern "c" fn grantpt(fd: c_int) c_int;
+    extern "c" fn unlockpt(fd: c_int) c_int;
+    extern "c" fn ptsname_r(fd: c_int, buffer: [*]u8, length: usize) c_int;
+    /// macOS's own signature: `std.c.ioctl` takes the request as a `c_int`,
+    /// which sign-extends requests with the top bit set (`TIOCSWINSZ`).
+    extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+
+    /// `TIOCSCTTY`, `_IO('t', 97)`: make this terminal the caller's
+    /// controlling one.
+    const make_controlling_terminal: u32 = 0x20007461;
+    /// `TIOCSWINSZ`, `_IOW('t', 103, struct winsize)`: set the window size.
+    const set_window_size: u32 = 0x80087467;
+};
+
+/// How `PosixPty.init` learns that its child's `exec` happened, or that it
+/// failed.
+///
+/// Linux: a pipe both ends of which are close-on-exec from the start; the
+/// child's `exec` closes the write end, so the parent reads its end (or the
+/// byte the child writes when `exec` fails).
+///
+/// macOS cannot make a pipe close-on-exec atomically, and a program another
+/// thread forks between `pipe` and `fcntl` would keep the write end, and the
+/// parent waiting for its end, as long as that program runs. So the parent
+/// asks the kernel instead (kqueue's `NOTE_EXEC`), which it must do before the
+/// child can `exec`: the child waits for a byte on a pipe first. Nothing waits
+/// for that pipe's end, so a copy another program keeps changes nothing.
+const ExecHandshake = struct {
+    const Self = @This();
+
+    /// The pipe's read and write ends; -1 once closed.
+    ends: [2]std.posix.fd_t,
+
+    /// Opens the pipe.
+    ///
+    /// Return: the handshake; `error.TtyUnavailable` when no pipe could be made.
+    fn init() !Self {
+        var ends: [2]std.posix.fd_t = undefined;
+        if (builtin.os.tag == .linux) {
+            if (std.os.linux.errno(std.os.linux.pipe2(&ends, .{ .CLOEXEC = true })) != .SUCCESS) return error.TtyUnavailable;
+        } else {
+            if (std.c.pipe(&ends) != 0) return error.TtyUnavailable;
+            // Only so the shell does not inherit them; see the type's doc.
+            for (ends) |end| _ = std.c.fcntl(end, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        }
+        const self = Self{ .ends = ends };
+        return self;
+    }
+
+    /// Closes whatever ends are still open.
+    ///
+    /// Parameters:
+    /// - `self`: the handshake.
+    ///
+    /// Return: nothing.
+    fn deinit(self: *Self) void {
+        for (&self.ends) |*end| Self.close(end);
+    }
+
+    /// The child's side, first thing after the fork: Linux drops the read
+    /// end; macOS drops the write end and waits for the parent's go-ahead,
+    /// exiting if it never comes. Only system calls.
+    fn childBegin(self: *Self) void {
+        if (builtin.os.tag == .linux) {
+            Self.close(&self.ends[0]);
+            return;
+        }
+        Self.close(&self.ends[1]);
+        var go: [1]u8 = undefined;
+        while (true) {
+            const rc = std.posix.system.read(self.ends[0], &go, 1);
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => if (rc == 1) break,
+                else => {},
+            }
+            std.c._exit(127);
+        }
+        Self.close(&self.ends[0]);
+    }
+
+    /// The child's side when `exec` failed: Linux writes the byte the parent
+    /// waits for; macOS's parent learns it from the exit.
+    fn childFailed(self: *const Self) void {
+        if (builtin.os.tag != .linux) return;
+        const failed = [1]u8{1};
+        _ = std.posix.system.write(self.ends[1], &failed, 1);
+    }
+
+    /// The parent's side: waits until the child has `exec`'d or exited.
+    ///
+    /// Parameters:
+    /// - `self`: the handshake.
+    /// - `pid`: the child.
+    ///
+    /// Return: true once the child has `exec`'d; false when it exited first,
+    /// or its fate could not be learned (the caller then kills it).
+    fn parentAwait(self: *Self, pid: std.posix.pid_t) bool {
+        if (builtin.os.tag != .linux) return self.parentAwaitDarwin(pid);
+
+        Self.close(&self.ends[1]);
+        var failed: [1]u8 = undefined;
+        while (true) {
+            const rc = std.posix.system.read(self.ends[0], &failed, 1);
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => return rc == 0,
+                else => |err| {
+                    log.warn("exec handshake failed [{t}]", .{err});
+                    return false;
+                },
+            }
+        }
+    }
+
+    /// macOS's parent side: watches the child for `NOTE_EXEC` and
+    /// `NOTE_EXIT`, then lets it go on.
+    fn parentAwaitDarwin(self: *Self, pid: std.posix.pid_t) bool {
+        Self.close(&self.ends[0]);
+        // Closing the go-ahead unwritten makes the child exit.
+        defer Self.close(&self.ends[1]);
+
+        const queue = std.c.kqueue();
+        if (queue < 0) {
+            log.warn("could not make a kqueue", .{});
+            return false;
+        }
+        defer _ = std.c.close(queue);
+
+        const watch = [1]std.c.Kevent{.{
+            .ident = @intCast(pid),
+            .filter = std.c.EVFILT.PROC,
+            .flags = std.c.EV.ADD,
+            .fflags = std.c.NOTE.EXEC | std.c.NOTE.EXIT,
+            .data = 0,
+            .udata = 0,
+        }};
+        var events: [1]std.c.Kevent = undefined;
+        if (std.c.kevent(queue, &watch, 1, &events, 0, null) < 0) {
+            log.warn("could not watch the child", .{});
+            return false;
+        }
+
+        const go = [1]u8{1};
+        if (std.posix.system.write(self.ends[1], &go, 1) != 1) return false;
+        while (true) {
+            const count = std.c.kevent(queue, &watch, 0, &events, 1, null);
+            if (count == 1) return events[0].fflags & std.c.NOTE.EXEC != 0;
+            if (count < 0 and std.posix.errno(count) == .INTR) continue;
+            log.warn("could not wait for the child", .{});
+            return false;
+        }
+    }
+
+    /// Closes one end, once.
+    fn close(end: *std.posix.fd_t) void {
+        if (end.* < 0) return;
+        _ = std.posix.system.close(end.*);
+        end.* = -1;
+    }
+};
+
+/// A shell on a pseudo-terminal: macOS and Linux.
+///
+/// The master side stays here; the shell gets the slave side as its stdin,
+/// stdout, stderr and controlling terminal, in a session of its own, so the
+/// line discipline turns Ctrl-C into SIGINT for whatever runs in it, as it
+/// would in a terminal window. That needs `setsid` and `TIOCSCTTY` between
+/// `fork` and `exec`, which `std.process.spawn` cannot do, so the child is
+/// forked here. It makes only system calls before `exec`, so forking a
+/// threaded process is safe. `init` returns once the child has exec'd
+/// (`ExecHandshake` tells it), so the shell's session exists by then.
+///
+/// Every descriptor it opens is close-on-exec from the start, so a program
+/// another thread starts meanwhile holds none of them. Nothing signals the
+/// program once it is reaped, by whichever thread: its id may belong to
+/// another process by then.
+pub const PosixPty = struct {
+    const Self = @This();
+
+    /// How long `read` waits before checking whether it was hung up.
+    const poll_ms = 250;
+
+    /// How long `read` waits for output after the shell has exited.
+    const drain_ms = 100;
+
+    /// After `hangup`, how long `read` waits for more of the shell's last
+    /// words before it reports the end.
+    const hangup_drain_ms = 300;
+
+    /// After `hangup`, the most `read` still returns, so a program that
+    /// floods its terminal cannot keep `read` from ending.
+    const hangup_drain_bytes = 64 * 1024;
+
+    /// How long a shell may ignore a hangup before it is killed.
+    const linger_ms = 5000;
+
+    /// How long `deinit` gives a program nobody waited for to go on the
+    /// hangup before it is killed.
+    const release_grace_ms = 500;
+
+    /// How often `deinit` looks for that program gone.
+    const reap_poll_ms = 10;
+
+    /// Room for the slave's path (`/dev/pts/12`, `/dev/ttys004`).
+    const path_size = 128;
+
+    /// The master side.
+    master: std.posix.fd_t,
+    /// The shell, a session and process group leader.
+    pid: std.posix.pid_t,
+    /// Set by `hangup`; `read` reports the end once the shell's last words
+    /// are read.
+    closing: std.atomic.Value(bool) = .init(false),
+    /// What `read` may still return after `hangup`.
+    hangup_budget: usize = hangup_drain_bytes,
+    /// The shell's wait status, once reaped. Set under `lock`, and never
+    /// changed after.
+    status: ?u32 = null,
+    /// Held across each reap and each signal, so no signal goes out once
+    /// the program is reaped. Only ever held for a system call or two.
+    lock: std.atomic.Mutex = .unlocked,
+
+    /// Starts `argv` on a new pseudo-terminal.
+    ///
+    /// Parameters:
+    /// - `allocator`: allocator for the call's scratch.
+    /// - `argv`: the program, by absolute path, and its arguments.
+    /// - `environ_map`: the program's environment.
+    /// - `cwd`: the directory it starts in, or null for this process's.
+    /// - `cols`, `rows`: the terminal's size.
+    ///
+    /// Return: the running shell; `error.TtyUnavailable` for an empty
+    /// `argv`, when no pseudo-terminal could be opened or the process could
+    /// not be forked; propagates allocation failure.
+    pub fn init(allocator: std.mem.Allocator, argv: []const []const u8, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8, cols: u16, rows: u16) !Self {
+        if (argv.len == 0) return error.TtyUnavailable;
+        log.debug("{s}:{d} :: {s} {s}", .{ @src().file, @src().line, @src().fn_name, argv[0] });
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+
+        // Everything the child touches is built before the fork.
+        const argv_z = try scratch.allocSentinel(?[*:0]const u8, argv.len, null);
+        for (argv, argv_z) |arg, *slot| slot.* = try scratch.dupeSentinel(u8, arg, 0);
+        const envp_z = try scratch.allocSentinel(?[*:0]const u8, environ_map.count(), null);
+        var entries = environ_map.iterator();
+        var index: usize = 0;
+        while (entries.next()) |entry| : (index += 1) {
+            envp_z[index] = try scratch.printSentinel("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }, 0);
+        }
+        const cwd_z: ?[*:0]const u8 = if (cwd) |path| try scratch.dupeSentinel(u8, path, 0) else null;
+
+        var path_buffer: [path_size]u8 = undefined;
+        const master = try Self.openMaster(&path_buffer);
+        errdefer _ = std.posix.system.close(master);
+
+        const slave_path: [*:0]const u8 = @ptrCast(&path_buffer);
+        // Close-on-exec, so a program another thread starts meanwhile does
+        // not inherit it and keep the master's reads from ever ending. The
+        // child's `dup2`s onto its stdio clear the flag there.
+        const slave_rc = std.posix.system.open(slave_path, .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, @as(std.posix.mode_t, 0));
+        if (std.posix.errno(slave_rc) != .SUCCESS) {
+            log.warn("could not open {s} [{t}]", .{ std.mem.sliceTo(slave_path, 0), std.posix.errno(slave_rc) });
+            return error.TtyUnavailable;
+        }
+        const slave: std.posix.fd_t = @intCast(slave_rc);
+        // After the slave's first open: macOS resets the size then.
+        Self.setSize(master, cols, rows);
+
+        defer _ = std.posix.system.close(slave);
+
+        var handshake = try ExecHandshake.init();
+        defer handshake.deinit();
+
+        const fork_rc = std.posix.system.fork();
+        if (std.posix.errno(fork_rc) != .SUCCESS) {
+            log.warn("could not fork [{t}]", .{std.posix.errno(fork_rc)});
+            return error.TtyUnavailable;
+        }
+        const pid: std.posix.pid_t = @intCast(fork_rc);
+        if (pid == 0) Self.becomeShell(master, slave, &handshake, argv_z, envp_z, cwd_z);
+
+        var self = Self{ .master = master, .pid = pid };
+        if (handshake.parentAwait(pid)) return self;
+        log.warn("could not start {s}", .{argv[0]});
+        // It has exited, or is waiting for a go-ahead that never comes.
+        self.send(.KILL);
+        self.awaitReap();
+        return error.TtyUnavailable;
+    }
+
+    /// Closes the master side, hanging up the shell if it still runs, and
+    /// reaps it if no `wait` has: given `release_grace_ms` to go on the
+    /// hangup, then killed, so no zombie is left behind.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal; nothing may be reading it.
+    ///
+    /// Return: nothing.
+    pub fn deinit(self: *Self) void {
+        _ = std.posix.system.close(self.master);
+        var waited: u32 = 0;
+        while (!self.reap()) : (waited += reap_poll_ms) {
+            if (waited == release_grace_ms) self.send(.KILL);
+            Self.pause(reap_poll_ms);
+        }
+    }
+
+    /// Reads what the shell wrote.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal.
+    /// - `buffer`: where to put it.
+    ///
+    /// Return: the bytes read; 0 once the shell has exited and its output
+    /// is drained, or after `hangup` once its output pauses for
+    /// `hangup_drain_ms` (or passes `hangup_drain_bytes`), so a shell's last
+    /// words (zsh's `Saving session...`) are still read; propagates
+    /// unexpected read failures.
+    pub fn read(self: *Self, buffer: []u8) !usize {
+        while (!self.closing.load(.acquire)) {
+            // Once the shell is gone, only what is already buffered is read:
+            // a job it left behind does not keep the terminal open.
+            const gone = self.reap();
+            var fds = [_]std.posix.pollfd{.{ .fd = self.master, .events = std.posix.POLL.IN, .revents = 0 }};
+            // After the exit, a moment for the last output to cross from the
+            // slave side.
+            const ready = std.posix.poll(&fds, if (gone) drain_ms else poll_ms) catch |err| {
+                log.warn("pty poll failed [{t}]", .{err});
+                return error.TtyUnavailable;
+            };
+            if (ready == 0) {
+                if (gone) return 0;
+                continue;
+            }
+
+            const rc = std.posix.system.read(self.master, buffer.ptr, buffer.len);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .INTR, .AGAIN => continue,
+                // Linux reports the slave's last close as EIO.
+                .IO => return 0,
+                else => |err| {
+                    log.warn("pty read failed [{t}]", .{err});
+                    return error.TtyUnavailable;
+                },
+            }
+        }
+        return self.readAfterHangup(buffer);
+    }
+
+    /// Writes what the operator typed.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal.
+    /// - `bytes`: the input.
+    ///
+    /// Return: nothing; `error.TtyUnavailable` once the shell is gone.
+    pub fn write(self: *const Self, bytes: []const u8) !void {
+        var done: usize = 0;
+        while (done < bytes.len) {
+            const rc = std.posix.system.write(self.master, bytes[done..].ptr, bytes.len - done);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => done += @intCast(rc),
+                .INTR, .AGAIN => continue,
+                else => return error.TtyUnavailable,
+            }
+        }
+    }
+
+    /// Changes the terminal's size; the shell gets SIGWINCH.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal.
+    /// - `cols`, `rows`: the new size.
+    ///
+    /// Return: nothing.
+    pub fn resize(self: *const Self, cols: u16, rows: u16) void {
+        Self.setSize(self.master, cols, rows);
+    }
+
+    /// Hangs up: SIGHUP to the shell's session, and `read` returns the end.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal.
+    ///
+    /// Return: nothing; a shell already gone is not an error.
+    pub fn hangup(self: *Self) void {
+        log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
+
+        self.closing.store(true, .release);
+        self.send(.HUP);
+    }
+
+    /// Sends a signal to the program's session (its process group, which it
+    /// leads), then to the program itself in case it left that group.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal.
+    /// - `sig`: the signal.
+    ///
+    /// Return: nothing; a program already gone is not an error, and one
+    /// already reaped is not signalled.
+    pub fn signal(self: *Self, sig: std.posix.SIG) void {
+        log.debug("{s}:{d} :: {s} {t}", .{ @src().file, @src().line, @src().fn_name, sig });
+
+        self.send(sig);
+    }
+
+    /// Reports whether the program has exited, reaping it if it has.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal.
+    ///
+    /// Return: true once it is reaped.
+    pub fn exited(self: *Self) bool {
+        return self.reap();
+    }
+
+    /// Waits for the shell to exit, killing it if it ignores a hangup.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal; called from the thread that reads it.
+    ///
+    /// Return: its exit status, or null when a signal ended it.
+    pub fn wait(self: *Self) ?i32 {
+        return switch (self.waitTerm()) {
+            .exited => |code| code,
+            else => null,
+        };
+    }
+
+    /// Waits for the shell to exit, as `wait` does, and says how it ended.
+    ///
+    /// Parameters:
+    /// - `self`: the terminal; called from the thread that reads it.
+    ///
+    /// Return: its exit code, or the signal that ended it.
+    pub fn waitTerm(self: *Self) std.process.Child.Term {
+        var lingered: u32 = 0;
+        while (!self.reap()) {
+            // Read while waiting: an exiting program can wait on its unread
+            // output (after `hangup`, `read` has stopped).
+            self.discardOutput(poll_ms);
+            if (!self.closing.load(.acquire)) continue;
+            lingered += poll_ms;
+            if (lingered >= linger_ms) self.send(.KILL);
+        }
+        const raw = self.status orelse return .{ .unknown = 0 };
+        // WIFEXITED / WEXITSTATUS, then WIFSIGNALED / WTERMSIG. Stops are
+        // never asked for, so 0x7f is `reap`'s marker for a failed waitpid.
+        const low = raw & 0x7f;
+        if (low == 0) return .{ .exited = @intCast((raw >> 8) & 0xff) };
+        if (low == 0x7f) return .{ .unknown = raw };
+        return .{ .signal = @fromBackingInt(@intCast(low)) };
+    }
+
+    /// Opens a new pseudo-terminal's master side and names its slave.
+    ///
+    /// Parameters:
+    /// - `path_buffer`: receives the slave's path, NUL-terminated.
+    ///
+    /// Return: the master; `error.TtyUnavailable` on failure.
+    fn openMaster(path_buffer: *[path_size]u8) !std.posix.fd_t {
+        switch (builtin.os.tag) {
+            .linux => {
+                const linux = std.os.linux;
+                const rc = linux.openat(linux.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
+                if (linux.errno(rc) != .SUCCESS) {
+                    log.warn("could not open /dev/ptmx [{t}]", .{linux.errno(rc)});
+                    return error.TtyUnavailable;
+                }
+                const master: std.posix.fd_t = @intCast(rc);
+                errdefer _ = linux.close(master);
+
+                var unlock: c_int = 0;
+                var number: c_uint = 0;
+                if (linux.errno(linux.ioctl(master, linux.T.IOCSPTLCK, @intFromPtr(&unlock))) != .SUCCESS or
+                    linux.errno(linux.ioctl(master, linux.T.IOCGPTN, @intFromPtr(&number))) != .SUCCESS)
+                {
+                    return error.TtyUnavailable;
+                }
+                _ = std.mem.printSentinel(path_buffer, "/dev/pts/{d}", .{number}, 0) catch return error.TtyUnavailable;
+                return master;
+            },
+            else => {
+                // What `posix_openpt` opens, but close-on-exec from the start,
+                // which it cannot ask for: set afterwards, a program another
+                // thread forks meanwhile could keep the master, and type into
+                // the session.
+                const rc = std.posix.system.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, @as(std.posix.mode_t, 0));
+                if (std.posix.errno(rc) != .SUCCESS) {
+                    log.warn("could not open /dev/ptmx [{t}]", .{std.posix.errno(rc)});
+                    return error.TtyUnavailable;
+                }
+                const master: std.posix.fd_t = @intCast(rc);
+                errdefer _ = std.c.close(master);
+
+                if (Darwin.grantpt(master) != 0 or Darwin.unlockpt(master) != 0) return error.TtyUnavailable;
+                if (Darwin.ptsname_r(master, path_buffer, path_buffer.len) != 0) return error.TtyUnavailable;
+                return master;
+            },
+        }
+    }
+
+    /// Collects the program's exit if it has exited, without waiting. Under
+    /// `lock`, so a reap never falls between `send`'s check and its signal.
+    ///
+    /// Return: true once `status` is set.
+    fn reap(self: *Self) bool {
+        self.acquire();
+        defer self.lock.unlock();
+        if (self.status != null) return true;
+        var status: if (builtin.os.tag == .linux) i32 else c_int = 0;
+        while (true) {
+            const rc = std.posix.system.waitpid(self.pid, &status, std.posix.W.NOHANG);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return false;
+                    self.status = @bitCast(@as(i32, status));
+                    return true;
+                },
+                .INTR => continue,
+                else => |err| {
+                    log.warn("waitpid failed [{t}]", .{err});
+                    // Nothing left to wait for.
+                    self.status = 0xff;
+                    return true;
+                },
+            }
+        }
+    }
+
+    /// `read` after `hangup`: what arrives within `hangup_drain_ms`, while
+    /// `hangup_budget` lasts.
+    ///
+    /// Return: the bytes read; 0 for the end.
+    fn readAfterHangup(self: *Self, buffer: []u8) usize {
+        if (self.hangup_budget == 0) return 0;
+        var fds = [_]std.posix.pollfd{.{ .fd = self.master, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, hangup_drain_ms) catch |err| {
+            log.debug("poll failed [{t}]", .{err});
+            return 0;
+        };
+        if (ready == 0) return 0;
+        const rc = std.posix.system.read(self.master, buffer.ptr, @min(buffer.len, self.hangup_budget));
+        if (std.posix.errno(rc) != .SUCCESS) return 0;
+        const count: usize = @intCast(rc);
+        self.hangup_budget -= count;
+        return count;
+    }
+
+    /// Waits up to `ms` for output, and reads and drops what arrives: an
+    /// exiting program closing the terminal waits for its unread output to
+    /// drain (macOS), so whoever waits for it must keep reading.
+    fn discardOutput(self: *const Self, ms: i32) void {
+        var fds = [_]std.posix.pollfd{.{ .fd = self.master, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, ms) catch |err| {
+            log.debug("poll failed [{t}]", .{err});
+            return;
+        };
+        if (ready == 0) return;
+        var buffer: [4096]u8 = undefined;
+        const rc = std.posix.system.read(self.master, &buffer, buffer.len);
+        if (std.posix.errno(rc) == .SUCCESS and rc > 0) {
+            log.debug("dropped {d} byte(s) of output nobody read", .{rc});
+            return;
+        }
+        // The slave side is closed (Linux reports EIO): nothing to drain, so
+        // the wait is a plain one, not a spin.
+        Self.pause(ms);
+    }
+
+    /// Waits until the program is reaped.
+    fn awaitReap(self: *Self) void {
+        while (!self.reap()) Self.pause(reap_poll_ms);
+    }
+
+    /// Signals the program's session (its process group, which it leads),
+    /// then the program itself in case it left that group; nothing once it
+    /// is reaped, since its id may belong to another process by then.
+    fn send(self: *Self, sig: std.posix.SIG) void {
+        self.acquire();
+        defer self.lock.unlock();
+        if (self.status != null) {
+            log.debug("{t} not sent: the program is reaped", .{sig});
+            return;
+        }
+        std.posix.kill(-self.pid, sig) catch |err| log.debug("session already gone [{t}]", .{err});
+        std.posix.kill(self.pid, sig) catch |err| log.debug("program already gone [{t}]", .{err});
+    }
+
+    /// Takes `lock`, spinning: it is held for a system call or two.
+    fn acquire(self: *Self) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    /// Sleeps for `ms`, without an `std.Io`.
+    fn pause(ms: i32) void {
+        var none = [_]std.posix.pollfd{};
+        _ = std.posix.poll(&none, ms) catch |err| {
+            log.debug("poll failed [{t}]", .{err});
+        };
+    }
+
+    /// Sets the terminal's window size.
+    fn setSize(master: std.posix.fd_t, cols: u16, rows: u16) void {
+        var size: std.posix.winsize = .{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
+        const rc = Self.ioctl(master, if (builtin.os.tag == .linux) std.os.linux.T.IOCSWINSZ else Darwin.set_window_size, @intFromPtr(&size));
+        if (rc != 0) log.debug("could not set the terminal size", .{});
+    }
+
+    /// Issues an `ioctl` with a pointer or integer argument.
+    ///
+    /// Return: 0 on success, nonzero on failure.
+    fn ioctl(fd: std.posix.fd_t, request: u32, arg: usize) usize {
+        if (builtin.os.tag == .linux) {
+            return if (std.os.linux.errno(std.os.linux.ioctl(fd, request, arg)) == .SUCCESS) 0 else 1;
+        }
+        return if (Darwin.ioctl(fd, request, arg) == 0) 0 else 1;
+    }
+
+    /// The child's side of the fork: make the slave its controlling terminal
+    /// and its stdio, then become the shell. Only system calls from here on.
+    fn becomeShell(master: std.posix.fd_t, slave: std.posix.fd_t, handshake: *ExecHandshake, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8) noreturn {
+        handshake.childBegin();
+        _ = std.posix.system.close(master);
+        _ = std.posix.system.setsid();
+        _ = Self.ioctl(slave, if (builtin.os.tag == .linux) std.os.linux.T.IOCSCTTY else Darwin.make_controlling_terminal, 0);
+        _ = std.posix.system.dup2(slave, 0);
+        _ = std.posix.system.dup2(slave, 1);
+        _ = std.posix.system.dup2(slave, 2);
+        if (slave > 2) _ = std.posix.system.close(slave);
+        if (cwd) |path| _ = std.posix.system.chdir(path);
+
+        // The parent may ignore SIGPIPE and its threads may block signals; the
+        // shell starts with neither.
+        const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(.PIPE, &default, null);
+        const empty = std.posix.sigemptyset();
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, &empty, null);
+
+        _ = std.posix.system.execve(argv[0].?, argv, envp);
+        handshake.childFailed();
+        if (builtin.os.tag == .linux) std.os.linux.exit_group(127);
+        std.c._exit(127);
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Unit Tests
+
+test {
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(PosixPty);
+}
+
+test "posix pty runs a program on a terminal" {
+    const allocator = std.testing.allocator;
+
+    var environ_map = std.process.Environ.Map.init(allocator);
+    defer environ_map.deinit();
+    try environ_map.put("TERM", "dumb");
+    try environ_map.put("PATH", "/bin:/usr/bin");
+
+    var pty = try mod.PosixPty.init(allocator, &.{ "/bin/sh", "-c", "test -t 0 && echo tty-ok; stty size; exit 3" }, &environ_map, null, 132, 43);
+    defer pty.deinit();
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    var buffer: [256]u8 = undefined;
+    while (true) {
+        const count = try pty.read(&buffer);
+        if (count == 0) break;
+        try output.appendSlice(allocator, buffer[0..count]);
+    }
+
+    try std.testing.expect(std.mem.find(u8, output.items, "tty-ok") != null);
+    // The size set on the master is the one the shell sees.
+    try std.testing.expect(std.mem.find(u8, output.items, "43 132") != null);
+    try std.testing.expectEqual(@as(?i32, 3), pty.wait());
+    // Reaped: its id may be another process's now, so nothing is signalled.
+    try std.testing.expect(pty.exited());
+    pty.signal(.TERM);
+}
+
+test "posix pty reports a program that cannot start" {
+    const allocator = std.testing.allocator;
+
+    var environ_map = std.process.Environ.Map.init(allocator);
+    defer environ_map.deinit();
+    try std.testing.expectError(error.TtyUnavailable, mod.PosixPty.init(allocator, &.{"/nonexistent/shell"}, &environ_map, null, 80, 24));
+    try std.testing.expectError(error.TtyUnavailable, mod.PosixPty.init(allocator, &.{}, &environ_map, null, 80, 24));
+}
+
+test "posix pty hangs up a shell that would run forever" {
+    const allocator = std.testing.allocator;
+
+    var environ_map = std.process.Environ.Map.init(allocator);
+    defer environ_map.deinit();
+
+    var pty = try mod.PosixPty.init(allocator, &.{ "/bin/sh", "-c", "while :; do sleep 1; done" }, &environ_map, null, 80, 24);
+    defer pty.deinit();
+    pty.resize(120, 40);
+
+    pty.hangup();
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try pty.read(&buffer));
+    // Ended by SIGHUP: no exit status.
+    try std.testing.expectEqual(@as(?i32, null), pty.wait());
+}
+
+test "posix pty reports the signal that ended a program" {
+    const allocator = std.testing.allocator;
+
+    var environ_map = std.process.Environ.Map.init(allocator);
+    defer environ_map.deinit();
+
+    var pty = try mod.PosixPty.init(allocator, &.{ "/bin/sh", "-c", "kill -TERM $$" }, &environ_map, null, 80, 24);
+    defer pty.deinit();
+    var buffer: [64]u8 = undefined;
+    while (try pty.read(&buffer) != 0) {}
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, pty.waitTerm());
+}
+
+test "posix pty reaps a program nobody waited for, killing one that ignores the hangup" {
+    const allocator = std.testing.allocator;
+
+    var environ_map = std.process.Environ.Map.init(allocator);
+    defer environ_map.deinit();
+
+    var pty = try mod.PosixPty.init(allocator, &.{ "/bin/sh", "-c", "trap '' HUP; echo ready; while :; do sleep 1; done" }, &environ_map, null, 80, 24);
+    // Only once the trap is set: a hangup before it would end the shell at once.
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    var buffer: [64]u8 = undefined;
+    while (std.mem.find(u8, output.items, "ready") == null) {
+        const count = try pty.read(&buffer);
+        if (count == 0) return error.TestUnexpectedResult;
+        try output.appendSlice(allocator, buffer[0..count]);
+    }
+
+    const pid = pty.pid;
+    pty.deinit();
+    // No zombie: there is no child of that id left to wait for.
+    var status: if (builtin.os.tag == .linux) i32 else c_int = 0;
+    try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG)));
+}
+
+test "posix pty reads a hung-up shell's last words, then reaps it" {
+    const allocator = std.testing.allocator;
+
+    var environ_map = std.process.Environ.Map.init(allocator);
+    defer environ_map.deinit();
+
+    // As zsh does on a hangup: a last line, without its line feed. The trap
+    // runs once the `sleep` it waits on is gone, after `read` saw the hangup.
+    var pty = try mod.PosixPty.init(allocator, &.{ "/bin/sh", "-c", "trap 'printf \"Saving session...\"; exit 0' HUP; echo ready; while :; do sleep 0.1; done" }, &environ_map, null, 80, 24);
+    defer pty.deinit();
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    var buffer: [64]u8 = undefined;
+    while (std.mem.find(u8, output.items, "ready") == null) {
+        const count = try pty.read(&buffer);
+        if (count == 0) return error.TestUnexpectedResult;
+        try output.appendSlice(allocator, buffer[0..count]);
+    }
+
+    pty.hangup();
+    while (true) {
+        const count = try pty.read(&buffer);
+        if (count == 0) break;
+        try output.appendSlice(allocator, buffer[0..count]);
+    }
+    try std.testing.expect(std.mem.endsWith(u8, output.items, "Saving session..."));
+    // It exits by its own hand, not the linger kill.
+    try std.testing.expectEqual(@as(?i32, 0), pty.wait());
+}
