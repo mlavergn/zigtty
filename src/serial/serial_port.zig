@@ -19,6 +19,20 @@ const Darwin = struct {
     const set_speed: c_ulong = 0x80085402;
     /// `TCIOFLUSH`: discard both directions.
     const flush_both: c_int = 3;
+    /// `CSTOPB`, from `<sys/termios.h>`: two stop bits. std 0.17 puts its
+    /// `CSTOPB` at 0x40, which macOS leaves unused.
+    const two_stop_bits: u64 = 0x400;
+};
+
+/// The rate bits of a Linux termios's `cflag`, which std leaves unnamed:
+/// `TCSETS` takes the rate from them, not from `ispeed` and `ospeed`.
+const Linux = struct {
+    const Self = @This();
+
+    /// `CBAUD` with `CBAUDEX`: the line rate.
+    const rate_bits: std.os.linux.tcflag_t = 0o10017;
+    /// `CIBAUD`: the input rate; 0 means the line rate.
+    const input_rate_bits: std.os.linux.tcflag_t = 0o10017 << 16;
 };
 
 /// What ends a line typed at a device: what `SerialPort.writeTyped` sends
@@ -58,6 +72,10 @@ pub const SerialOptions = struct {
     /// How long `read` waits for data before `error.Timeout`; 0 waits for as
     /// long as it takes.
     read_timeout_ms: u32 = 0,
+    /// How long a write waits for the device to take more before
+    /// `error.Timeout` (a stalled link, or flow control holding it); 0 waits
+    /// for as long as it takes.
+    write_timeout_ms: u32 = 2000,
     /// What `writeTyped` sends for Return; the device decides, so its
     /// adopter says.
     line_ending: SerialLineEnding = .cr,
@@ -100,6 +118,8 @@ pub const SerialPort = struct {
     handle: std.posix.fd_t,
     /// How long `read` waits; 0 waits for as long as it takes.
     read_timeout_ms: u32,
+    /// How long a write waits for room; 0 waits for as long as it takes.
+    write_timeout_ms: u32,
     /// What `writeTyped` sends for Return.
     line_ending: SerialLineEnding,
 
@@ -109,7 +129,7 @@ pub const SerialPort = struct {
     /// Parameters:
     /// - `io`: IO capability, for telling a tty from anything else.
     /// - `path`: the device, e.g. `/dev/cu.usbserial-210`; borrowed.
-    /// - `options`: line rate and read timeout.
+    /// - `options`: line rate, timeouts and line ending.
     ///
     /// Return: the open port; the caller `deinit`s it. Propagates open and
     /// termios failures (`error.FileNotFound` for a missing device);
@@ -126,7 +146,7 @@ pub const SerialPort = struct {
             .NONBLOCK = true,
             .CLOEXEC = true,
         }, 0);
-        var self = Self{ .io = io, .path = path, .handle = handle, .read_timeout_ms = options.read_timeout_ms, .line_ending = options.line_ending };
+        var self = Self{ .io = io, .path = path, .handle = handle, .read_timeout_ms = options.read_timeout_ms, .write_timeout_ms = options.write_timeout_ms, .line_ending = options.line_ending };
         errdefer self.deinit();
 
         // Asked first: on macOS, `tcgetattr` on a device that is not a tty
@@ -154,8 +174,11 @@ pub const SerialPort = struct {
     /// - `self`: the port.
     /// - `bytes`: the data.
     ///
-    /// Return: nothing; `error.WriteFailed` when the device refuses.
+    /// Return: nothing; `error.WriteFailed` when the device refuses,
+    /// `error.Timeout` when it takes nothing for `write_timeout_ms` (part of
+    /// `bytes` may have gone).
     pub fn writeAll(self: *const Self, bytes: []const u8) !void {
+        const timeout_ms: i32 = if (self.write_timeout_ms == 0) -1 else std.math.lossyCast(i32, self.write_timeout_ms);
         var sent: usize = 0;
         while (sent < bytes.len) {
             const rc = std.posix.system.write(self.handle, bytes[sent..].ptr, bytes.len - sent);
@@ -163,7 +186,10 @@ pub const SerialPort = struct {
                 .SUCCESS => sent += @intCast(rc),
                 .INTR => continue,
                 // The buffer is full; the bytes still need sending.
-                .AGAIN => _ = try self.wait(std.posix.POLL.OUT, -1),
+                .AGAIN => if (!try self.wait(std.posix.POLL.OUT, timeout_ms)) {
+                    log.warn("{s} took nothing for {d} ms; {d} of {d} byte(s) sent", .{ self.path, self.write_timeout_ms, sent, bytes.len });
+                    return error.Timeout;
+                },
                 else => |err| {
                     log.warn("could not write to {s} [{t}]", .{ self.path, err });
                     return error.WriteFailed;
@@ -180,7 +206,8 @@ pub const SerialPort = struct {
     /// - `self`: the port.
     /// - `bytes`: the keys typed.
     ///
-    /// Return: nothing; `error.WriteFailed` when the device refuses.
+    /// Return: nothing; `error.WriteFailed` when the device refuses,
+    /// `error.Timeout` when it stops taking bytes (`writeAll`).
     pub fn writeTyped(self: *const Self, bytes: []const u8) !void {
         if (self.line_ending == .cr) return self.writeAll(bytes);
         var rest = bytes;
@@ -370,29 +397,14 @@ pub const SerialPort = struct {
     /// Return: nothing; propagates termios failures,
     /// `error.UnsupportedBaudRate`, `error.BaudRateRejected`.
     fn configure(self: *const Self, baud: ?u32) !void {
-        var settings = mod.tty.RawTerminal.rawSettings(try std.posix.tcgetattr(self.handle));
-
-        // A device's line, beyond a terminal's raw mode: no flow control of
-        // either kind, one stop bit, no modem lines, and the receiver on.
-        settings.iflag.IXOFF = false;
-        settings.iflag.IXANY = false;
-        settings.lflag.ECHOE = false;
-        settings.cflag.CSTOPB = false;
-        settings.cflag.CLOCAL = true;
-        settings.cflag.CREAD = true;
-        if (@hasField(@TypeOf(settings.cflag), "CRTSCTS")) @field(settings.cflag, "CRTSCTS") = false;
-        // Reads wait in `poll`; the read itself returns what has arrived.
-        settings.cc[@backingInt(std.posix.V.MIN)] = 0;
-        settings.cc[@backingInt(std.posix.V.TIME)] = 0;
+        const settings = Self.lineSettings(try std.posix.tcgetattr(self.handle));
 
         const rate = baud orelse {
             try std.posix.tcsetattr(self.handle, .NOW, settings);
             return;
         };
         if (Self.standardSpeed(rate)) |speed| {
-            settings.ispeed = speed;
-            settings.ospeed = speed;
-            try std.posix.tcsetattr(self.handle, .NOW, settings);
+            try std.posix.tcsetattr(self.handle, .NOW, Self.withSpeed(settings, speed));
             return;
         }
         if (builtin.os.tag != .macos) {
@@ -416,6 +428,49 @@ pub const SerialPort = struct {
         else
             Darwin.tcflush(self.handle, Darwin.flush_both) != 0;
         if (failed) log.debug("could not flush {s}", .{self.path});
+    }
+
+    /// A device's line, from its current settings: a terminal's raw mode,
+    /// and beyond it no flow control of any kind, one stop bit, no modem
+    /// lines, and the receiver on.
+    fn lineSettings(current: std.posix.termios) std.posix.termios {
+        var settings = mod.tty.RawTerminal.rawSettings(current);
+        settings.iflag.IXOFF = false;
+        settings.iflag.IXANY = false;
+        settings.lflag.ECHOE = false;
+        settings.cflag.CLOCAL = true;
+        settings.cflag.CREAD = true;
+        if (builtin.os.tag == .macos) {
+            // std's `CSTOPB` is not macOS's (`Darwin.two_stop_bits`).
+            settings.cflag = @bitCast(@as(u64, @bitCast(settings.cflag)) & ~Darwin.two_stop_bits);
+            // macOS's `CRTSCTS` is the first two; the rest hold output or
+            // input on the other modem lines.
+            settings.cflag.CCTS_OFLOW = false;
+            settings.cflag.CRTS_IFLOW = false;
+            settings.cflag.CDTR_IFLOW = false;
+            settings.cflag.CDSR_OFLOW = false;
+            settings.cflag.CCAR_OFLOW = false;
+        } else {
+            settings.cflag.CSTOPB = false;
+            settings.cflag.CRTSCTS = false;
+        }
+        // Reads wait in `poll`; the read itself returns what has arrived.
+        settings.cc[@backingInt(std.posix.V.MIN)] = 0;
+        settings.cc[@backingInt(std.posix.V.TIME)] = 0;
+        return settings;
+    }
+
+    /// `settings` at a rate the platform names (`standardSpeed`).
+    fn withSpeed(settings: std.posix.termios, speed: std.posix.speed_t) std.posix.termios {
+        var rated = settings;
+        rated.ispeed = speed;
+        rated.ospeed = speed;
+        if (builtin.os.tag == .linux) {
+            // Where `TCSETS` reads the rate (`Linux`), the input's the same.
+            const cflag: std.os.linux.tcflag_t = @bitCast(rated.cflag);
+            rated.cflag = @bitCast((cflag & ~(Linux.rate_bits | Linux.input_rate_bits)) | @backingInt(speed));
+        }
+        return rated;
     }
 
     /// The `termios` constant for a rate, when the platform names one.
@@ -473,6 +528,31 @@ test "a serial port names the standard rates, and macOS needs its ioctl past 230
         .linux => try std.testing.expect(mod.SerialPort.standardSpeed(921600) != null),
         else => {},
     }
+}
+
+test "a serial line has one stop bit and no flow control of any kind" {
+    // Every control bit set, as another program may have left a device.
+    var current = std.mem.zeroes(std.posix.termios);
+    current.cflag = @bitCast(~@as(@typeInfo(@TypeOf(current.cflag)).@"struct".backing_integer.?, 0));
+    const settings = mod.SerialPort.lineSettings(current);
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(settings.cflag)) & Darwin.two_stop_bits);
+        try std.testing.expect(!settings.cflag.CCTS_OFLOW and !settings.cflag.CRTS_IFLOW);
+        try std.testing.expect(!settings.cflag.CDTR_IFLOW and !settings.cflag.CDSR_OFLOW and !settings.cflag.CCAR_OFLOW);
+    } else {
+        try std.testing.expect(!settings.cflag.CSTOPB and !settings.cflag.CRTSCTS);
+    }
+    try std.testing.expect(settings.cflag.CLOCAL and settings.cflag.CREAD);
+}
+
+test "a Linux serial rate goes where the kernel reads it, replacing the one before" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var current = std.mem.zeroes(std.posix.termios);
+    current.cflag = @bitCast(@as(std.os.linux.tcflag_t, @backingInt(std.posix.speed_t.B9600)) | (@as(std.os.linux.tcflag_t, @backingInt(std.posix.speed_t.B9600)) << 16));
+    const rated = mod.SerialPort.withSpeed(mod.SerialPort.lineSettings(current), .B921600);
+    const cflag: std.os.linux.tcflag_t = @bitCast(rated.cflag);
+    try std.testing.expectEqual(@backingInt(std.posix.speed_t.B921600), cflag & Linux.rate_bits);
+    try std.testing.expectEqual(@as(std.os.linux.tcflag_t, 0), cflag & Linux.input_rate_bits);
 }
 
 test "the IOSSIOSPEED request matches what the system header computes" {

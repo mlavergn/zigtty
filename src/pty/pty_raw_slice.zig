@@ -11,7 +11,9 @@ const mod = @import("module.zig");
 pub const PtyRawSlice = struct {
     const Self = @This();
 
-    /// The bytes; owned by whoever asked for them.
+    /// Frees `bytes`.
+    allocator: std.mem.Allocator,
+    /// The bytes; owned by the slice, freed by `deinit`.
     bytes: []u8,
     /// Total bytes the terminal had produced once these had been read.
     offset: usize,
@@ -19,23 +21,25 @@ pub const PtyRawSlice = struct {
     /// Bundles a run of bytes with the offset that follows it.
     ///
     /// Parameters:
-    /// - `bytes`: the run; ownership passes to the slice's holder.
+    /// - `allocator`: the one `bytes` came from; stored, for `deinit`.
+    /// - `bytes`: the run; ownership passes to the slice (an empty one need
+    ///   not come from `allocator`).
     /// - `offset`: total bytes produced once the run was read.
     ///
-    /// Return: the slice.
-    pub fn init(bytes: []u8, offset: usize) !Self {
-        const self = Self{ .bytes = bytes, .offset = offset };
+    /// Return: the slice; the caller `deinit`s it.
+    pub fn init(allocator: std.mem.Allocator, bytes: []u8, offset: usize) !Self {
+        const self = Self{ .allocator = allocator, .bytes = bytes, .offset = offset };
         return self;
     }
 
-    /// Releases nothing; the holder frees `bytes` with the allocator it passed to `PtySession.rawSinceOwned`.
+    /// Frees the bytes.
     ///
     /// Parameters:
-    /// - `self`: the slice.
+    /// - `self`: the slice; invalid afterwards.
     ///
     /// Return: nothing.
     pub fn deinit(self: *Self) void {
-        _ = self;
+        self.allocator.free(self.bytes);
     }
 };
 
@@ -44,10 +48,9 @@ pub const PtyRawSlice = struct {
 
 test "a slice carries its bytes and the offset after them" {
     const allocator = std.testing.allocator;
-    const bytes = try allocator.dupe(u8, "abc");
-    defer allocator.free(bytes);
-
-    var slice = try mod.PtyRawSlice.init(bytes, 10);
+    // Owned by the slice from here; the testing allocator reports a leak if
+    // `deinit` does not free it.
+    var slice = try mod.PtyRawSlice.init(allocator, try allocator.dupe(u8, "abc"), 10);
     defer slice.deinit();
     try std.testing.expectEqualStrings("abc", slice.bytes);
     try std.testing.expectEqual(@as(usize, 10), slice.offset);

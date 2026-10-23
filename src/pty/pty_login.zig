@@ -24,6 +24,8 @@ pub const PtyLogin = struct {
 
     /// Most output kept: plenty for a page, a code and an error.
     pub const max_output = 64 * 1024;
+    /// Longest line `typeLine` sends: far past any code a sign-in asks for.
+    pub const max_line_len = 4 * 1024;
     /// Columns the CLI lays its text out for. Wide, so a long URL stays on one line.
     pub const columns: u16 = 1000;
     /// Rows of the pseudoterminal.
@@ -46,6 +48,10 @@ pub const PtyLogin = struct {
     /// What the CLI printed, as plain text, bounded. Owned.
     text: std.ArrayList(u8) = .empty,
     end: mod.PtyLoginEnd = .running,
+    /// A carriage return left the cursor at the start of the last line, so
+    /// the next text replaces that line, as it does on the screen (a
+    /// spinner, a progress line); a line feed or a row move keeps it.
+    rewind: bool = false,
     reader_group: std.Io.Group = .init,
     /// Set once `start` has the reader running; until then `deinit` reaps the CLI itself.
     reading: bool = false,
@@ -69,6 +75,10 @@ pub const PtyLogin = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
+        if (argv.len == 0) {
+            log.warn("no sign-in to start", .{});
+            return error.TtyUnavailable;
+        }
         // A session of its own, not only a group: in a group of a program that
         // runs on a terminal, the CLI would keep that terminal as its own, and
         // the kernel stops it the first time it touches it from the background.
@@ -119,18 +129,33 @@ pub const PtyLogin = struct {
     ///
     /// Parameters:
     /// - `self`: the run.
-    /// - `line`: what to type; surrounding whitespace is dropped.
+    /// - `line`: what to type; surrounding whitespace is dropped, and so are
+    ///   its control bytes (a line break in it included), as a terminal drops
+    ///   them from pasted text: a pasted code is one line, and never keys.
     ///
-    /// Return: nothing; `error.EmptyInput` for a blank line, `error.TtyClosed` once the CLI has exited, `error.TtyUnavailable` when the write fails.
+    /// Return: nothing; `error.EmptyInput` when nothing but whitespace and control bytes is left, `error.InputTooLong` past `max_line_len`, `error.TtyClosed` once the CLI has exited, `error.TtyUnavailable` when the write fails.
     pub fn typeLine(self: *Self, line: []const u8) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
-        if (trimmed.len == 0) return error.EmptyInput;
+        if (trimmed.len > max_line_len) return error.InputTooLong;
+        // Room for the line and the Return after it.
+        // SAFETY: only the prefix filled below is sent.
+        var typed: [max_line_len + 1]u8 = undefined;
+        var len: usize = 0;
+        for (trimmed) |byte| {
+            if (std.ascii.isControl(byte)) continue;
+            typed[len] = byte;
+            len += 1;
+        }
+        if (std.mem.trim(u8, typed[0..len], " ").len == 0) return error.EmptyInput;
         if (self.ended() != .running) return error.TtyClosed;
         // A carriage return is Enter on a terminal.
-        try self.pty.write(trimmed);
-        try self.pty.write("\r");
+        typed[len] = '\r';
+        self.pty.write(typed[0 .. len + 1]) catch |err| {
+            log.warn("could not type into the sign-in [{t}]", .{err});
+            return err;
+        };
     }
 
     /// Copies what the CLI has printed so far, as plain text.
@@ -288,14 +313,27 @@ pub const PtyLogin = struct {
     /// Return: nothing; propagates allocation failure, past the bound nothing is kept.
     fn absorb(self: *Self, event: mod.vt.VtEvent) std.mem.Allocator.Error!void {
         const kept: []const u8 = switch (event) {
-            .text => |text| text,
-            .lineFeed => "\n",
+            .text => |text| text: {
+                if (self.rewind) self.dropLastLine();
+                break :text text;
+            },
+            .lineFeed => line: {
+                self.rewind = false;
+                break :line "\n";
+            },
+            .carriageReturn => {
+                self.rewind = true;
+                return;
+            },
             .tab => " ",
             // A repaint (ConPTY's, or a CLI's own) moves the cursor instead
             // of writing line feeds and spaces: a move to another row ends
             // the line, and a skip along it (or a run erased) is a gap.
             .csi => |csi| if (csi.private != null) return else switch (csi.final) {
-                'A', 'B', 'E', 'F', 'H', 'f', 'd' => self.separator('\n'),
+                'A', 'B', 'E', 'F', 'H', 'f', 'd' => row: {
+                    self.rewind = false;
+                    break :row self.separator('\n');
+                },
                 'C', 'X' => self.separator(' '),
                 else => return,
             },
@@ -303,6 +341,14 @@ pub const PtyLogin = struct {
         };
         const room = max_output -| self.text.items.len;
         try self.text.appendSlice(self.allocator, kept[0..@min(room, kept.len)]);
+    }
+
+    /// Drops the text's last line, which a carriage return has the CLI
+    /// write over.
+    fn dropLastLine(self: *Self) void {
+        self.rewind = false;
+        const line_start = if (std.mem.findScalarLast(u8, self.text.items, '\n')) |at| at + 1 else 0;
+        self.text.shrinkRetainingCapacity(line_start);
     }
 
     /// What a cursor move adds to the text: `byte`, unless the text is
@@ -338,6 +384,21 @@ test "a repaint's cursor moves become line breaks and gaps" {
     try std.testing.expectEqualStrings("visit https://example.com/x\ncode: ABCD-1234\n", login.text.items);
     try std.testing.expectEqualStrings("https://example.com/x", mod.PtyLogin.urlStarting(login.text.items, "https://").?);
     try std.testing.expectEqualStrings("ABCD-1234", mod.PtyLogin.wordAfter(login.text.items, "code:").?);
+}
+
+test "a carriage return has the next text replace the line, and CR LF still ends it" {
+    const allocator = std.testing.allocator;
+    // Only the decoder and the text are used.
+    var login: mod.PtyLogin = .{ .allocator = allocator, .io = std.testing.io, .pty = undefined, .decoder = try mod.vt.VtDecoder.init() };
+    defer login.text.deinit(allocator);
+    defer login.decoder.deinit();
+
+    // A spinner redrawn in place, then its outcome; the CR LF arrives split.
+    try login.decoder.decode("visit https://example.com/x\r", &login, mod.PtyLogin.absorb);
+    try login.decoder.decode("\n- Waiting\r\\ Waiting\r", &login, mod.PtyLogin.absorb);
+    try login.decoder.decode("Error: denied\r\n", &login, mod.PtyLogin.absorb);
+    try std.testing.expectEqualStrings("visit https://example.com/x\nError: denied\n", login.text.items);
+    try std.testing.expectEqualStrings("Error: denied", mod.PtyLogin.lastLineStarting(login.text.items, &.{"Error:"}).?);
 }
 
 test "a label's word, a URL and an error line are read out of a CLI's text" {
@@ -382,9 +443,20 @@ test "a sign-in on a pseudoterminal shows its page, takes a typed code and ends 
     try std.testing.expectEqualStrings("https://example.com/x", mod.PtyLogin.urlStarting(text, "https://").?);
 
     try std.testing.expectError(error.EmptyInput, login.typeLine("  "));
-    try login.typeLine("4321");
+    try std.testing.expectError(error.EmptyInput, login.typeLine("\x03 \x1b"));
+    const long: [mod.PtyLogin.max_line_len + 1]u8 = @splat('1');
+    try std.testing.expectError(error.InputTooLong, login.typeLine(&long));
+    // A paste's escape and line break are dropped, not typed as keys or a second line.
+    try login.typeLine("43\x1b2\n1");
     try std.testing.expectEqual(mod.PtyLoginEnd.succeeded, login.waitForEnd(5000));
     try std.testing.expectError(error.TtyClosed, login.typeLine("again"));
+}
+
+test "a sign-in with no program is refused" {
+    const allocator = std.testing.allocator;
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try std.testing.expectError(error.TtyUnavailable, mod.PtyLogin.init(allocator, std.testing.io, &.{}, &environ, null));
 }
 
 test "a sign-in that is abandoned is stopped, and one that exits non-zero failed" {

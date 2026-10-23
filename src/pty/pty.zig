@@ -27,6 +27,9 @@ pub const Pty = struct {
     /// How often `stop` looks for the program gone during its grace period.
     const stop_poll_ms: u64 = 10;
 
+    /// Android's shell, where there is no `/bin/sh`.
+    const android_shell = "/system/bin/sh";
+
     backend: PtyBackend,
 
     /// Starts a program on a new terminal, exactly as given: no login shell,
@@ -36,7 +39,7 @@ pub const Pty = struct {
     /// its controlling one and in front of it, as a terminal emulator starts
     /// a shell, so nothing it does there is stopped, and signalling its group
     /// reaches whatever it started. Windows: it runs in a job of its own, for
-    /// `kill` to reach the same.
+    /// `kill` to reach the same, and never as a batch file (`isBatchFile`).
     ///
     /// Parameters:
     /// - `allocator`: allocator for the call's scratch.
@@ -61,7 +64,11 @@ pub const Pty = struct {
         const found = try Self.findProgram(scratch, io, argv[0], Self.pathOf(environ_map));
         if (found) |path| {
             const resolved = try scratch.dupe([]const u8, argv);
-            resolved[0] = path;
+            // POSIX: the program starts in `cwd`, so a relative path (`./tool`,
+            // or one found on a relative `PATH` entry) is made absolute here,
+            // where it was found. Windows resolves it here itself.
+            const relative = builtin.os.tag != .windows and !std.Io.Dir.path.isAbsolute(path);
+            resolved[0] = if (relative) try Self.absolutePath(scratch, io, path) else path;
             program = resolved;
         } else if (builtin.os.tag != .windows) {
             log.warn("{s} is not a program here", .{argv[0]});
@@ -69,9 +76,13 @@ pub const Pty = struct {
         }
         // Windows: a name not on `PATH` goes to `CreateProcess` as it is,
         // which looks in its own places (the system directory among them).
+        if (builtin.os.tag == .windows and Self.isBatchFile(program[0])) {
+            log.warn("{s} is a batch file; run it through cmd.exe /c", .{program[0]});
+            return error.TtyUnavailable;
+        }
         const cols = @max(size.cols, 1);
         const rows = @max(size.rows, 1);
-        const self = Self{ .backend = try PtyBackend.init(allocator, program, environ_map, cwd, cols, rows) };
+        const self = Self{ .backend = try PtyBackend.init(allocator, io, program, environ_map, cwd, cols, rows) };
         return self;
     }
 
@@ -300,8 +311,9 @@ pub const Pty = struct {
 
     /// The operator's login shell.
     ///
-    /// - macOS, Linux: `$SHELL -l`, or `/bin/sh -l` when `SHELL` is not an
-    ///   absolute path.
+    /// - macOS, Linux: `$SHELL -l`. When `SHELL` is not an absolute path:
+    ///   Termux's `$PREFIX/bin/login` (it starts the user's shell itself),
+    ///   else `/bin/sh -l`, else Android's `/system/bin/sh -l`.
     /// - Windows: `pwsh.exe -NoLogo` from `PATH`, else Windows PowerShell.
     ///
     /// Parameters:
@@ -312,8 +324,17 @@ pub const Pty = struct {
     /// Return: the program and its arguments; propagates allocation failure.
     pub fn defaultShell(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.process.Environ.Map) ![]const []const u8 {
         if (builtin.os.tag != .windows) {
-            const shell = environ_map.get("SHELL") orelse "/bin/sh";
-            const program = if (std.mem.startsWith(u8, shell, "/")) shell else "/bin/sh";
+            const shell = environ_map.get("SHELL") orelse "";
+            if (std.mem.startsWith(u8, shell, "/")) return allocator.dupe([]const u8, &.{ try allocator.dupe(u8, shell), "-l" });
+
+            if (environ_map.get("PREFIX")) |prefix| {
+                if (std.mem.startsWith(u8, prefix, "/")) {
+                    const login = try std.Io.Dir.path.join(allocator, &.{ prefix, "bin", "login" });
+                    if (Self.exists(io, login)) return allocator.dupe([]const u8, &.{login});
+                }
+            }
+            // Android has no `/bin/sh`.
+            const program = if (Self.exists(io, "/bin/sh") or !Self.exists(io, android_shell)) "/bin/sh" else android_shell;
             return allocator.dupe([]const u8, &.{ try allocator.dupe(u8, program), "-l" });
         }
 
@@ -379,6 +400,35 @@ pub const Pty = struct {
         return true;
     }
 
+    /// `path` against this process's directory.
+    fn absolutePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+        const current = std.process.currentPathAlloc(io, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                log.warn("could not read this directory, for {s} [{t}]", .{ path, err });
+                return error.TtyUnavailable;
+            },
+        };
+        return std.Io.Dir.path.join(allocator, &.{ current, path });
+    }
+
+    /// Reports whether `path` names something that exists.
+    fn exists(io: std.Io, path: []const u8) bool {
+        std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+        return true;
+    }
+
+    /// Reports whether Windows would run `name` as a batch file: it ends in
+    /// `.bat` or `.cmd`, in any case, even before dots or spaces, which
+    /// Windows drops from a file name. `CreateProcess` runs one through
+    /// `cmd.exe`, which parses its arguments by rules of its own that
+    /// `WindowsPty`'s quoting cannot guard: an `&` in one runs a second
+    /// command.
+    fn isBatchFile(name: []const u8) bool {
+        const extension = std.Io.Dir.path.extension(std.mem.trimEnd(u8, name, ". "));
+        return std.ascii.eqlIgnoreCase(extension, ".bat") or std.ascii.eqlIgnoreCase(extension, ".cmd");
+    }
+
     /// The `PATH` in `environ_map`, which Windows spells in any case.
     fn pathOf(environ_map: *const std.process.Environ.Map) []const u8 {
         if (environ_map.get("PATH")) |path| return path;
@@ -420,6 +470,31 @@ test "pty picks the login shell" {
 
     try environ_map.put("SHELL", "zsh");
     try std.testing.expectEqualStrings("/bin/sh", (try mod.Pty.defaultShell(arena.allocator(), std.testing.io, &environ_map))[0]);
+
+    // Termux: no usable `SHELL`, but `$PREFIX/bin/login`, which takes no `-l`.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "bin");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bin/login", .data = "#!/bin/sh\n" });
+    const prefix = try std.Io.Dir.path.join(arena.allocator(), &.{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const prefix_absolute = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, prefix, arena.allocator());
+    try environ_map.put("PREFIX", prefix_absolute);
+    const login = try mod.Pty.defaultShell(arena.allocator(), std.testing.io, &environ_map);
+    try std.testing.expectEqual(@as(usize, 1), login.len);
+    try std.testing.expect(std.mem.endsWith(u8, login[0], "/bin/login"));
+}
+
+test "pty makes a relative program absolute against this directory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const current = try std.process.currentPathAlloc(std.testing.io, arena.allocator());
+    const absolute = try mod.Pty.absolutePath(arena.allocator(), std.testing.io, "./tool");
+    try std.testing.expect(std.Io.Dir.path.isAbsolute(absolute));
+    try std.testing.expect(std.mem.startsWith(u8, absolute, current));
+    try std.testing.expect(std.mem.endsWith(u8, absolute, "tool"));
 }
 
 test "pty finds a program on PATH" {
@@ -432,6 +507,15 @@ test "pty finds a program on PATH" {
     try std.testing.expectEqualStrings("./tool", (try mod.Pty.findProgram(scratch, io, "./tool", "/bin")).?);
     try std.testing.expectEqualStrings("/bin/sh", (try mod.Pty.findProgram(scratch, io, "sh", "/nowhere::/bin")).?);
     try std.testing.expectEqual(@as(?[]const u8, null), try mod.Pty.findProgram(scratch, io, "no-such-program-here", "/bin"));
+}
+
+test "pty knows a batch file however it is spelled" {
+    try std.testing.expect(mod.Pty.isBatchFile("npm.cmd"));
+    try std.testing.expect(mod.Pty.isBatchFile("C:\\tools\\Build.BAT"));
+    try std.testing.expect(mod.Pty.isBatchFile("x.cmd. ."));
+    try std.testing.expect(!mod.Pty.isBatchFile("cmd.exe"));
+    try std.testing.expect(!mod.Pty.isBatchFile("C:\\x.cmd\\tool.exe"));
+    try std.testing.expect(!mod.Pty.isBatchFile("pwsh"));
 }
 
 test "pty finds a program on the Windows PATH" {

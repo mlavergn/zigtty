@@ -104,7 +104,9 @@ pub const RawMode = enum {
     /// Every byte, Ctrl-C included, read unechoed and untranslated, and
     /// output written untouched: for driving a terminal that lives elsewhere.
     full,
-    /// Keys read one at a time, unechoed, Ctrl-C and Ctrl-D as bytes; output
+    /// Keys read one at a time, unechoed, Ctrl-C and Ctrl-D as bytes (and
+    /// Ctrl-S, Ctrl-Q, Ctrl-V and Ctrl-O, which flow control and the
+    /// terminal's own line editing would otherwise take); output
     /// is processed as usual, so `\n` still starts a new line: for a line
     /// editor that draws its own line.
     keys,
@@ -141,6 +143,10 @@ pub const RawTerminal = struct {
     var raw_termios: std.posix.termios = undefined;
     /// The actions `signals` had before raw mode, handed back on a signal.
     var previous_actions: [signals.len]std.posix.Sigaction = undefined;
+    /// Raw mode is on, so a signal whose own handler returns puts it back.
+    /// Set before the terminal goes raw and cleared before it is put back,
+    /// so no signal makes it raw again once `deinit` has restored it.
+    var raw_on: std.atomic.Value(bool) = .init(false);
 
     io: std.Io,
     mode: RawMode,
@@ -195,9 +201,15 @@ pub const RawTerminal = struct {
         // reports with a stack trace.
         if (!(std.Io.File.stdin().isTty(io) catch false)) return error.NotATerminal;
         const saved = std.posix.tcgetattr(std.posix.STDIN_FILENO) catch return error.NotATerminal;
-        std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, rawTermios(saved, mode)) catch return error.NotATerminal;
         var self = Self{ .io = io, .mode = mode, .saved = saved };
+        // The handlers first, so a signal that arrives as the terminal goes
+        // raw still puts it back.
         self.handleSignals();
+        if (self.handles_signals) raw_on.store(true, .seq_cst);
+        std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, rawTermios(saved, mode)) catch {
+            self.releaseSignals();
+            return error.NotATerminal;
+        };
         return self;
     }
 
@@ -215,12 +227,13 @@ pub const RawTerminal = struct {
             _ = Console.SetConsoleOutputCP(self.saved.output_page);
             return;
         }
+        // Before the terminal is put back: a signal from here on restores it
+        // too, and never makes it raw again.
+        if (self.handles_signals) raw_on.store(false, .seq_cst);
         std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.saved) catch |err| {
             log.warn("could not restore the terminal [{t}]", .{err});
         };
-        if (!self.handles_signals) return;
-        for (signals, &previous_actions) |sig, *previous| std.posix.sigaction(sig, previous, null);
-        restore_termios = null;
+        self.releaseSignals();
     }
 
     /// Reads the terminal's size.
@@ -381,6 +394,10 @@ pub const RawTerminal = struct {
                 raw.lflag.ECHO = false;
                 raw.lflag.ICANON = false;
                 raw.lflag.ISIG = false;
+                // Ctrl-S and Ctrl-Q (flow control), Ctrl-V and Ctrl-O (the
+                // terminal's literal-next and discard) are keys too.
+                raw.iflag.IXON = false;
+                raw.lflag.IEXTEN = false;
             },
             .full => {
                 raw = rawSettings(saved);
@@ -443,6 +460,16 @@ pub const RawTerminal = struct {
         }
     }
 
+    /// Gives `signals` back the actions they had, if this terminal took them
+    /// over.
+    fn releaseSignals(self: *Self) void {
+        if (!self.handles_signals) return;
+        raw_on.store(false, .seq_cst);
+        for (signals, &previous_actions) |sig, *previous| std.posix.sigaction(sig, previous, null);
+        restore_termios = null;
+        self.handles_signals = false;
+    }
+
     /// Restores the terminal, then hands the signal to the action it had
     /// before raw mode. The default is put back and the signal raised again,
     /// to be delivered (ending the process) once this handler returns. A
@@ -476,7 +503,7 @@ pub const RawTerminal = struct {
     /// Puts raw mode back after the program's own handler returned, while
     /// raw mode is still on.
     fn reraw() void {
-        if (restore_termios == null) return;
+        if (!raw_on.load(.seq_cst)) return;
         _ = std.posix.system.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, &raw_termios);
     }
 };
@@ -525,6 +552,17 @@ test "raw terminal hands a signal to the program's own handler and stays" {
     RawTerminal.onSignal(.HUP, &info, null);
     RawTerminal.onSignal(.HUP, &info, null);
     try std.testing.expectEqual(@as(u32, 2), test_handled);
+}
+
+test "raw terminal's key mode reads every control key, and output stays processed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var saved = std.mem.zeroes(std.posix.termios);
+    saved.iflag.IXON = true;
+    saved.lflag.IEXTEN = true;
+    saved.oflag.OPOST = true;
+    const keys = RawTerminal.rawTermios(saved, .keys);
+    try std.testing.expect(!keys.iflag.IXON and !keys.lflag.IEXTEN);
+    try std.testing.expect(keys.oflag.OPOST);
 }
 
 test "raw terminal needs a terminal" {

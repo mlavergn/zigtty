@@ -61,6 +61,9 @@ pub const TtyClient = struct {
     raw: ?mod.RawTerminal,
     /// Set by the sink when the remote terminal exits or its connection drops.
     finished: std.atomic.Value(bool) = .init(false),
+    /// The exit status the sink reported. Written by the sink's worker before
+    /// it sets `finished`, so read only once `finished` is seen set
+    /// (`exitCode`).
     code: ?i32 = null,
     /// The last output written did not end its line.
     line_open: std.atomic.Value(bool) = .init(false),
@@ -130,7 +133,7 @@ pub const TtyClient = struct {
             while (!self.finished.load(.acquire)) {
                 std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(poll_ms), .clock = .awake }, self.io) catch break;
             }
-            return self.code;
+            return self.exitCode();
         };
 
         var current = self.size();
@@ -152,7 +155,7 @@ pub const TtyClient = struct {
             if (typed.bytes.len > 0) remote.input(typed.bytes) catch break;
             if (typed.detach) break;
         }
-        return self.code;
+        return self.exitCode();
     }
 
     /// Ends the line the remote terminal's output left open, so whatever
@@ -169,6 +172,12 @@ pub const TtyClient = struct {
 
         if (!self.line_open.swap(false, .acq_rel)) return;
         Self.write(self, "\r\n");
+    }
+
+    /// The remote program's exit status, or null when it has not exited
+    /// (detached, cut off): `code` only once `finished` says it is written.
+    fn exitCode(self: *const Self) ?i32 {
+        return if (self.finished.load(.acquire)) self.code else null;
     }
 
     fn write(context: *anyopaque, bytes: []const u8) void {

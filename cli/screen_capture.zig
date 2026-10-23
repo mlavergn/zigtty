@@ -103,7 +103,6 @@ pub const ScreenCapture = struct {
             if (session.exitStatus() != null) return;
             var fresh = try session.rawSinceOwned(self.allocator, offset);
             defer fresh.deinit();
-            defer self.allocator.free(fresh.bytes);
             quiet = if (fresh.bytes.len > 0) 0 else quiet + poll_ms;
             offset = fresh.offset;
             if (offset > 0 and quiet >= quiet_ms) return;

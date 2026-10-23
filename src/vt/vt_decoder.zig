@@ -11,7 +11,8 @@ const VtDecoderState = enum {
     escapeIntermediate,
     csi,
     osc,
-    /// After an ESC inside an OSC: the start of ST, or a stray ESC.
+    /// After an ESC inside an OSC: ST, or another escape, which ends the OSC
+    /// as well.
     oscEscape,
     /// Inside a DCS, SOS, PM or APC string, which runs to ST.
     string,
@@ -156,6 +157,8 @@ pub const VtDecoder = struct {
                         },
                         // ESC may begin the ST terminator.
                         0x1b => self.state = .oscEscape,
+                        // CAN and SUB cancel the OSC.
+                        0x18, 0x1a => self.state = .ground,
                         else => |byte| self.appendOsc(byte),
                     }
                     index += 1;
@@ -164,14 +167,14 @@ pub const VtDecoder = struct {
                     if (bytes[index] == '\\') {
                         // ST: ESC \ closes the OSC.
                         self.state = .ground;
-                        try self.emitOsc(context, emit);
+                        index += 1;
                     } else {
-                        // A stray ESC inside the payload; keep collecting.
-                        self.appendOsc(0x1b);
-                        self.appendOsc(bytes[index]);
-                        self.state = .osc;
+                        // Any other escape ends the OSC too, rather than
+                        // swallowing the stream until a BEL, and is decoded
+                        // as itself: the byte is read again in `.escape`.
+                        self.state = .escape;
                     }
-                    index += 1;
+                    try self.emitOsc(context, emit);
                 },
                 .string => {
                     switch (bytes[index]) {
@@ -558,6 +561,18 @@ test "OSC accepts the ST terminator as well as BEL" {
     const result = try traceOwned(std.testing.allocator, "\x1b]2;title\x1b\\rest");
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings("osc:2:title text:rest", result);
+}
+
+test "an escape inside an OSC ends it and decodes as itself" {
+    const result = try traceOwned(std.testing.allocator, "\x1b]0;t\x1b[2Jhello");
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("osc:0:t csi:J:2 text:hello", result);
+}
+
+test "CAN and SUB cancel an OSC" {
+    const result = try traceOwned(std.testing.allocator, "\x1b]0;t\x18hello\x1b]2;u\x1aworld");
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("text:helloworld", result);
 }
 
 test "two-byte escapes decode as themselves" {

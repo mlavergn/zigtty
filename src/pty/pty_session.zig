@@ -102,7 +102,7 @@ pub const PtySession = struct {
         // consumer's emulator implements: xterm.js implements xterm's.
         try environ_map.put("TERM", mod.Pty.default_term);
 
-        const size = options.size orelse mod.tty.TerminalSize{ .cols = initial_columns, .rows = initial_rows };
+        const size = Self.screenSize(options.size orelse mod.tty.TerminalSize{ .cols = initial_columns, .rows = initial_rows });
         var pty = try mod.Pty.init(allocator, io, options.argv, environ_map, options.cwd, size);
         errdefer {
             pty.kill();
@@ -319,7 +319,7 @@ pub const PtySession = struct {
     /// - `allocator`: owns the returned bytes.
     /// - `offset`: total bytes the reader has already seen; `0` for everything retained.
     ///
-    /// Return: the new bytes (caller-owned) and the offset to resume from; `error.OutOfMemory`.
+    /// Return: the new bytes and the offset to resume from, which the caller `deinit`s; `error.OutOfMemory`.
     pub fn rawSinceOwned(self: *Self, allocator: std.mem.Allocator, offset: usize) std.mem.Allocator.Error!mod.PtyRawSlice {
         // An emulator is fed a stream, not a snapshot: replaying bytes it has
         // rendered would re-run their escapes. Asking only for what is new also
@@ -332,33 +332,36 @@ pub const PtySession = struct {
         // It has lost the bytes between, and its emulator will render the first
         // of these mid-sequence; there is nothing left to hand it instead.
         const from = @max(offset, self.raw_base);
-        if (from >= total) return try mod.PtyRawSlice.init(&.{}, total);
+        if (from >= total) return try mod.PtyRawSlice.init(allocator, &.{}, total);
 
         const bytes = try allocator.dupe(u8, self.raw.items[from - self.raw_base ..]);
-        return try mod.PtyRawSlice.init(bytes, total);
+        return try mod.PtyRawSlice.init(allocator, bytes, total);
     }
 
     /// Resizes the terminal and its screen model; the program gets `SIGWINCH`.
     ///
     /// Parameters:
     /// - `self`: the running session.
-    /// - `columns`: visible columns; at least one.
-    /// - `rows`: visible rows; at least one.
+    /// - `columns`: visible columns; clamped to `1..VtScreen.max_dimension`.
+    /// - `rows`: visible rows; clamped the same way.
     ///
-    /// Return: nothing; `error.TtyClosed` when the CLI has exited, `error.OutOfMemory`.
+    /// Return: nothing; `error.TtyClosed` when the CLI has exited, `error.OutOfMemory` (the terminal keeps its size).
     pub fn resize(self: *Self, columns: u16, rows: u16) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         if (!self.alive.load(.acquire)) return error.TtyClosed;
-        self.pty.resize(columns, rows);
+        const size = Self.screenSize(.{ .cols = columns, .rows = rows });
 
         // The screen has to agree with the terminal it is modelling, or every
-        // line the CLI now writes for the new width wraps at the old one.
+        // line the CLI now writes for the new width wraps at the old one: the
+        // screen first, since only it can fail, and both under the lock, so
+        // two resizes cannot leave them at different sizes.
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.screen.resize(columns, rows);
+        try self.screen.resize(size.cols, size.rows);
+        self.pty.resize(size.cols, size.rows);
 
-        log.debug("terminal resized to {d}x{d}", .{ columns, rows });
+        log.debug("terminal resized to {d}x{d}", .{ size.cols, size.rows });
     }
 
     /// Reports whether the CLI is still running.
@@ -369,6 +372,13 @@ pub const PtySession = struct {
     /// Return: true while the CLI is running.
     pub fn isAlive(self: *const Self) bool {
         return self.alive.load(.acquire);
+    }
+
+    /// A size the screen can model, so the terminal is never wider or taller
+    /// than the screen that follows it.
+    fn screenSize(size: mod.tty.TerminalSize) mod.tty.TerminalSize {
+        const limit = mod.vt.VtScreen.max_dimension;
+        return .{ .cols = std.math.clamp(size.cols, 1, limit), .rows = std.math.clamp(size.rows, 1, limit) };
     }
 
     /// Writes text with every CRLF or bare CR collapsed to a single LF, and
@@ -496,6 +506,12 @@ test "a prompt's control bytes are dropped, so it cannot end the paste or send k
     try std.testing.expectEqualStrings("a[201~\nrm -rf ~\tcaf\u{e9}", out.written());
 }
 
+test "a session's terminal is never larger than its screen" {
+    const limit = mod.vt.VtScreen.max_dimension;
+    try std.testing.expectEqual(mod.tty.TerminalSize{ .cols = limit, .rows = 40 }, mod.PtySession.screenSize(.{ .cols = 1500, .rows = 40 }));
+    try std.testing.expectEqual(mod.tty.TerminalSize{ .cols = 1, .rows = 1 }, mod.PtySession.screenSize(.{ .cols = 0, .rows = 0 }));
+}
+
 test "text without line endings is passed through untouched" {
     const allocator = std.testing.allocator;
 
@@ -548,7 +564,6 @@ test "a session runs a program on a terminal, echoes what it is sent and keeps i
 
     var raw = try session.rawSinceOwned(allocator, 0);
     defer raw.deinit();
-    defer allocator.free(raw.bytes);
     try std.testing.expect(std.mem.find(u8, raw.bytes, "hello pty") != null);
 
     // Nothing new past the end; a reader resumes from the offset it was handed.
@@ -618,7 +633,6 @@ test "a session runs a program on a Windows console, takes prompts, resizes and 
     try std.testing.expect(try waitForScreen(&session, "42"));
     var raw = try session.rawSinceOwned(allocator, 0);
     defer raw.deinit();
-    defer allocator.free(raw.bytes);
     try std.testing.expect(std.mem.find(u8, raw.bytes, "42") != null);
 
     try session.resize(100, 30);

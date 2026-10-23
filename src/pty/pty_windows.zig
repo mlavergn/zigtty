@@ -115,6 +115,8 @@ pub const WindowsPty = struct {
     ///
     /// Parameters:
     /// - `allocator`: allocator for the call's scratch.
+    /// - `io`: unused: the console's own waits keep time here. Taken so
+    ///   both backends start alike (`PosixPty` keeps it).
     /// - `argv`: the program, by path, and its arguments.
     /// - `environ_map`: the program's whole environment.
     /// - `cwd`: the directory it starts in, or null for this process's.
@@ -123,7 +125,8 @@ pub const WindowsPty = struct {
     /// Return: the running shell; `error.TtyUnavailable` for an empty
     /// `argv`, or when the console or the process could not be created;
     /// propagates allocation failure.
-    pub fn init(allocator: std.mem.Allocator, argv: []const []const u8, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8, cols: u16, rows: u16) !Self {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8, cols: u16, rows: u16) !Self {
+        _ = io;
         if (argv.len == 0) return error.TtyUnavailable;
         log.debug("{s}:{d} :: {s} {s}", .{ @src().file, @src().line, @src().fn_name, argv[0] });
 
@@ -529,7 +532,7 @@ test "windows pty quotes a command line" {
     , try WindowsPty.commandLine(scratch, &.{ "git", "commit", "-m", "say \"hi\"", "C:\\a b\\", "C:\\plain\\", "", "x\\\"y" }));
     try std.testing.expectEqualStrings("zig \"bb\tbb\" \"cc\ncc\"", try WindowsPty.commandLine(scratch, &.{ "zig", "bb\tbb", "cc\ncc" }));
     try std.testing.expectError(error.TtyUnavailable, WindowsPty.commandLine(scratch, &.{"quo\"te"}));
-    try std.testing.expectError(error.TtyUnavailable, WindowsPty.init(std.testing.allocator, &.{}, undefined, null, 80, 24));
+    try std.testing.expectError(error.TtyUnavailable, WindowsPty.init(std.testing.allocator, std.testing.io, &.{}, undefined, null, 80, 24));
 }
 
 test "windows pty runs a program on a console" {
@@ -539,7 +542,7 @@ test "windows pty runs a program on a console" {
     defer environ_map.deinit();
     try environ_map.put("ZIGTTY_PROBE", "from-the-map");
 
-    var pty = try mod.WindowsPty.init(allocator, &.{ "cmd.exe", "/d", "/c", "echo ok %ZIGTTY_PROBE% & exit 3" }, &environ_map, null, 80, 24);
+    var pty = try mod.WindowsPty.init(allocator, std.testing.io, &.{ "cmd.exe", "/d", "/c", "echo ok %ZIGTTY_PROBE% & exit 3" }, &environ_map, null, 80, 24);
     defer pty.deinit();
     pty.watch();
 
@@ -565,7 +568,7 @@ test "windows pty kills the program and everything it started" {
     defer environ_map.deinit();
 
     // cmd, a second cmd it starts in the background, and a ping under each.
-    var pty = try mod.WindowsPty.init(allocator, &.{ "cmd.exe", "/d", "/c", "start /b cmd.exe /d /c ping -n 60 127.0.0.1 >nul & ping -n 60 127.0.0.1 >nul" }, &environ_map, null, 80, 24);
+    var pty = try mod.WindowsPty.init(allocator, std.testing.io, &.{ "cmd.exe", "/d", "/c", "start /b cmd.exe /d /c ping -n 60 127.0.0.1 >nul & ping -n 60 127.0.0.1 >nul" }, &environ_map, null, 80, 24);
     defer pty.deinit();
     pty.watch();
 
