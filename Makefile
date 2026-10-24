@@ -6,17 +6,16 @@
 #
 ###############################################
 
+# Optional include to extend the makefile targets
+-include ../styleguide/Makefile.in
+
 .DEFAULT_GOAL := all
 
-.PHONY: all validate build cli dist run linux linux-arm windows windows-arm targets test format lint docs tag clean
+.PHONY: all build cli dist run linux linux-arm windows windows-arm targets test docs tag clean
 
 # ---------------------------------------------
 # Configuration
 # ---------------------------------------------
-
-# The style guide the linter reads: the `styleguide` submodule, or any
-# checkout of it (`make lint STYLEGUIDE=../styleguide`).
-STYLEGUIDE ?= styleguide
 
 # The released version, read from build.zig.zon (the source of truth).
 VERSION := $(shell sed -n -E 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' build.zig.zon)
@@ -28,10 +27,6 @@ VERSION := $(shell sed -n -E 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"
 # Build, format, and test.
 all: build format test
 	@echo "done"
-
-# Full pre-commit gate: clean, format, lint, build, then test.
-validate: clean format lint build test
-	@echo "validate done"
 
 # ---------------------------------------------
 # Build
@@ -82,24 +77,6 @@ targets:
 # Run the unit test suite.
 test:
 	zig build test --summary all
-
-# ---------------------------------------------
-# Format & lint
-# ---------------------------------------------
-
-# Format the Zig sources. Named explicitly: `/bin/sh` has no `**`, and a
-# bare `zig fmt .` would reach into the fetched packages under zig-pkg/.
-format:
-	zig fmt build.zig build.zig.zon src cli
-
-# The files the linters see. Neither linter has an exclude option, so they are
-# handed a list; without it they lint `zig-pkg/`. Add new source roots here.
-LINT_FILES := build.zig $(shell find src cli -name '*.zig')
-
-# Lint the Zig sources. Warnings are errors.
-lint:
-	zlintpre $(LINT_FILES)
-	@printf '%s\n' $(LINT_FILES) | zlint -c $(STYLEGUIDE) -S
 
 # ---------------------------------------------
 # Documentation
