@@ -31,6 +31,8 @@ pub const Pty = struct {
     const android_shell = "/system/bin/sh";
 
     backend: PtyBackend,
+    /// `startReader` started a task that reads the output.
+    reading: bool = false,
 
     /// Starts a program on a new terminal, exactly as given: no login shell,
     /// no `TERM` of its own.
@@ -41,7 +43,6 @@ pub const Pty = struct {
     /// reaches whatever it started. Windows: it runs in a job of its own, for
     /// `kill` to reach the same, and never as a batch file (`isBatchFile`).
     ///
-    /// Parameters:
     /// - `allocator`: allocator for the call's scratch.
     /// - `io`: IO interface, for looking along `PATH`.
     /// - `argv`: the program and its arguments; a bare name is looked for on
@@ -49,13 +50,15 @@ pub const Pty = struct {
     /// - `environ_map`: the program's whole environment, `TERM` included.
     /// - `cwd`: the directory it starts in, or null for this process's.
     /// - `size`: the terminal's size.
-    ///
-    /// Return: the running program; `error.TtyUnavailable` when it is not
-    /// found or could not be started; propagates allocation failure.
+    /// - Returns: the running program; `error.TtyUnavailable` when it is not
+    ///   found or could not be started, or when an argument, the directory or
+    ///   an environment value holds a NUL; propagates
+    ///   allocation failure.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8, size: mod.tty.TerminalSize) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         if (argv.len == 0) return error.TtyUnavailable;
+        if (!Self.isPassable(argv, environ_map, cwd)) return error.TtyUnavailable;
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -88,10 +91,8 @@ pub const Pty = struct {
 
     /// Releases the terminal, hanging the shell up if it still runs.
     ///
-    /// Parameters:
     /// - `self`: the terminal; nothing may be reading it.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         self.backend.deinit();
     }
@@ -100,7 +101,6 @@ pub const Pty = struct {
     /// with this process's environment, the login shell and the home
     /// directory.
     ///
-    /// Parameters:
     /// - `allocator`: allocator for the call's scratch.
     /// - `io`: IO interface, for finding PowerShell on Windows.
     /// - `environ`: this process's environment, which the shell inherits
@@ -110,9 +110,8 @@ pub const Pty = struct {
     /// - `size`: the terminal's size.
     /// - `term`: its type; `default_term` when empty or not a terminal type
     ///   (`isTermName`), since it may come from another machine.
-    ///
-    /// Return: the running shell; `error.TtyUnavailable` when it could not be
-    /// started; propagates allocation failure.
+    /// - Returns: the running shell; `error.TtyUnavailable` when it could not be
+    ///   started; propagates allocation failure.
     pub fn spawn(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, command: ?[]const []const u8, size: mod.tty.TerminalSize, term: []const u8) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -133,33 +132,30 @@ pub const Pty = struct {
 
     /// Reads what the shell wrote.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
     /// - `buffer`: where to put it.
-    ///
-    /// Return: the bytes read, 0 at the end; propagates read failures.
+    /// - Returns: the bytes read, 0 at the end; propagates read failures.
     pub fn read(self: *Self, buffer: []u8) !usize {
         return self.backend.read(buffer);
     }
 
     /// Writes what the operator typed.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
     /// - `bytes`: the input.
-    ///
-    /// Return: nothing; `error.TtyUnavailable` once the shell is gone.
+    /// - Returns: nothing; `error.TtyUnavailable` once the shell is gone;
+    ///   POSIX: `error.Timeout` when the program takes none of it for 2 s (it
+    ///   reads nothing, and its input queue is full), so a caller that also
+    ///   reads keys is never held by it.
     pub fn write(self: *const Self, bytes: []const u8) !void {
         return self.backend.write(bytes);
     }
 
     /// Changes the terminal's size.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
     /// - `cols`, `rows`: the new size.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn resize(self: *Self, cols: u16, rows: u16) void {
         self.backend.resize(@max(cols, 1), @max(rows, 1));
     }
@@ -168,10 +164,8 @@ pub const Pty = struct {
     /// else holds the terminal: ConPTY keeps its output open after the shell
     /// exits, so the Windows backend closes it then. POSIX reads already end.
     ///
-    /// Parameters:
     /// - `self`: the terminal, at the address it keeps until `deinit`.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn watch(self: *Self) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -180,10 +174,8 @@ pub const Pty = struct {
 
     /// Hangs the shell up; `read` then reaches the end.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn hangup(self: *Self) void {
         self.backend.hangup();
     }
@@ -193,10 +185,8 @@ pub const Pty = struct {
     /// `watch`'s callback to close once the shell exits: closing it here
     /// could wait for output only this thread drains. POSIX hangs up.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn terminate(self: *Self) void {
         if (builtin.os.tag == .windows) self.backend.terminate() else self.backend.hangup();
     }
@@ -206,12 +196,10 @@ pub const Pty = struct {
     /// attached to it a close event (Windows). Its output is still read until
     /// it has gone, and on Windows the console stays closed.
     ///
-    /// Parameters:
     /// - `self`: the terminal; on Windows not on the thread that reads it.
     ///   POSIX sends nothing once the program is reaped, since its id may
     ///   belong to another process by then.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn requestExit(self: *Self) void {
         if (builtin.os.tag == .windows) self.backend.hangup() else self.backend.signal(.TERM);
     }
@@ -219,10 +207,8 @@ pub const Pty = struct {
     /// Ends the program and everything it started, at once: `SIGKILL` to its
     /// session (POSIX), or its job ended (Windows).
     ///
-    /// Parameters:
     /// - `self`: the terminal; as `requestExit`.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn kill(self: *Self) void {
         if (builtin.os.tag == .windows) self.backend.kill() else self.backend.signal(.KILL);
     }
@@ -232,16 +218,22 @@ pub const Pty = struct {
     /// Nothing is signalled once the program is reaped (POSIX), since its
     /// id may belong to another process by then.
     ///
-    /// Parameters:
+    /// On Windows without a reader (`startReader` never ran, or was
+    /// refused) it kills at once: asking closes the console, which before
+    /// Windows 11 24H2 waits for output that nobody is left to read.
+    ///
     /// - `self`: the terminal; on Windows not on the thread that reads it.
     /// - `io`: IO interface, for the grace period's waits.
     /// - `grace_ms`: how long it may take; 0 kills it right after asking.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn stop(self: *Self, io: std.Io, grace_ms: u64) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         if (self.exited()) return;
+        if (builtin.os.tag == .windows and !self.reading) {
+            self.kill();
+            return;
+        }
         self.requestExit();
         var waited: u64 = 0;
         while (waited < grace_ms and !self.exited()) : (waited += stop_poll_ms) {
@@ -253,10 +245,8 @@ pub const Pty = struct {
     /// Reports whether the program has exited, without waiting. POSIX reaps
     /// it if it has, so a later `wait` returns at once.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: true once it has exited.
+    /// - Returns: true once it has exited.
     pub fn exited(self: *Self) bool {
         return self.backend.exited();
     }
@@ -268,14 +258,12 @@ pub const Pty = struct {
     /// failed start: `async` would run it inline once the pool's slots are
     /// taken, and it would not return until the program exits.
     ///
-    /// Parameters:
     /// - `self`: the terminal, at the address it keeps until `deinit`.
     /// - `io`: IO interface the task runs on.
     /// - `group`: the group the task joins; the caller awaits it.
     /// - `reader`: the task's function, taking `context`.
     /// - `context`: its argument.
-    ///
-    /// Return: nothing; `error.TtyUnavailable` when the task is refused.
+    /// - Returns: nothing; `error.TtyUnavailable` when the task is refused.
     pub fn startReader(self: *Self, io: std.Io, group: *std.Io.Group, comptime reader: anytype, context: anytype) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -286,25 +274,22 @@ pub const Pty = struct {
             log.warn("could not start the terminal's reader [{t}]", .{err});
             return error.TtyUnavailable;
         };
+        self.reading = true;
     }
 
     /// Waits for the shell to exit.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: its exit status, or null when a signal ended it.
+    /// - Returns: its exit status, or null when a signal ended it.
     pub fn wait(self: *Self) ?i32 {
         return self.backend.wait();
     }
 
     /// Waits for the program to exit, as `wait` does, and says how it ended.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: its exit code, or (POSIX) the signal that ended it; Windows
-    /// codes past 255 are `.unknown`, carrying the whole code.
+    /// - Returns: its exit code, or (POSIX) the signal that ended it; Windows
+    ///   codes past 255 are `.unknown`, carrying the whole code.
     pub fn waitTerm(self: *Self) std.process.Child.Term {
         return self.backend.waitTerm();
     }
@@ -316,12 +301,10 @@ pub const Pty = struct {
     ///   else `/bin/sh -l`, else Android's `/system/bin/sh -l`.
     /// - Windows: `pwsh.exe -NoLogo` from `PATH`, else Windows PowerShell.
     ///
-    /// Parameters:
     /// - `allocator`: allocator for the result; typically an arena.
     /// - `io`: IO interface, for looking along `PATH`.
     /// - `environ_map`: the environment.
-    ///
-    /// Return: the program and its arguments; propagates allocation failure.
+    /// - Returns: the program and its arguments; propagates allocation failure.
     pub fn defaultShell(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.process.Environ.Map) ![]const []const u8 {
         if (builtin.os.tag != .windows) {
             const shell = environ_map.get("SHELL") orelse "";
@@ -349,19 +332,18 @@ pub const Pty = struct {
     /// Finds the program a command names: itself when it holds a path
     /// separator, else the first of that name on `path_list`.
     ///
-    /// POSIX: the first executable file. Windows: the name as given when it
+    /// POSIX: the first executable regular file, so a directory of that
+    /// name (a checkout on `PATH`) is passed over. Windows: the name as given when it
     /// has an extension, else with `.exe`, then `.com`, as `CreateProcess`
     /// would add; never a batch file (`.cmd`, `.bat`), which only `cmd.exe`
     /// runs, with its own rules for arguments.
     ///
-    /// Parameters:
     /// - `allocator`: owns the result; typically an arena.
     /// - `io`: IO interface, for checking each candidate.
     /// - `name`: the command.
     /// - `path_list`: the `PATH` to search: `:`-separated, `;` on Windows.
-    ///
-    /// Return: the path, or null when nothing on `PATH` matches; propagates
-    /// allocation failure.
+    /// - Returns: the path, or null when nothing on `PATH` matches; propagates
+    ///   allocation failure.
     pub fn findProgram(allocator: std.mem.Allocator, io: std.Io, name: []const u8, path_list: []const u8) !?[]const u8 {
         const windows = builtin.os.tag == .windows;
         const separators: []const u8 = if (windows) "/\\:" else "/";
@@ -379,6 +361,8 @@ pub const Pty = struct {
                 const file = try std.mem.concat(allocator, u8, &.{ name, suffix });
                 const candidate = try std.Io.Dir.path.join(allocator, &.{ directory, file });
                 std.Io.Dir.cwd().access(io, candidate, .{ .execute = !windows }) catch continue;
+                const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
+                if (stat.kind != .file) continue;
                 return candidate;
             }
         }
@@ -388,10 +372,8 @@ pub const Pty = struct {
     /// Reports whether `text` looks like a terminal type: letters, digits,
     /// `-`, `.` and `_`, at most 32 of them.
     ///
-    /// Parameters:
     /// - `text`: the candidate, possibly from another machine.
-    ///
-    /// Return: true for a plausible `TERM`.
+    /// - Returns: true for a plausible `TERM`.
     pub fn isTermName(text: []const u8) bool {
         if (text.len == 0 or text.len > max_term) return false;
         for (text) |char| {
@@ -400,7 +382,43 @@ pub const Pty = struct {
         return true;
     }
 
+    /// Reports whether the strings a program is started with reach it whole.
+    /// A NUL ends a string where the system reads it: an argument would be
+    /// cut short (on Windows the whole command line, dropping the arguments
+    /// after it), and an environment value would end early or, on Windows,
+    /// add a variable of its own.
+    ///
+    /// - `argv`: the program and its arguments.
+    /// - `environ_map`: the program's environment.
+    /// - `cwd`: the directory it starts in, or null.
+    /// - Returns: true when none holds a NUL.
+    fn isPassable(argv: []const []const u8, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8) bool {
+        for (argv) |arg| {
+            if (std.mem.findScalar(u8, arg, 0) == null) continue;
+            log.warn("an argument of {s} holds a NUL", .{std.mem.sliceTo(argv[0], 0)});
+            return false;
+        }
+        if (cwd) |path| if (std.mem.findScalar(u8, path, 0) != null) {
+            log.warn("the directory for {s} holds a NUL", .{std.mem.sliceTo(argv[0], 0)});
+            return false;
+        };
+        var entries = environ_map.iterator();
+        while (entries.next()) |entry| {
+            // Names: `Environ.Map.put` refuses a NUL or `=` in one already.
+            if (std.mem.findScalar(u8, entry.value_ptr.*, 0) == null) continue;
+            log.warn("the environment variable {s} holds a NUL", .{entry.key_ptr.*});
+            return false;
+        }
+        return true;
+    }
+
     /// `path` against this process's directory.
+    ///
+    /// - `allocator`: owns the returned path.
+    /// - `io`: the I/O implementation.
+    /// - `path`: a relative path.
+    /// - Returns: the absolute path; `error.TtyUnavailable` when this
+    ///   directory cannot be read; propagates allocation failure.
     fn absolutePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
         const current = std.process.currentPathAlloc(io, allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -413,6 +431,10 @@ pub const Pty = struct {
     }
 
     /// Reports whether `path` names something that exists.
+    ///
+    /// - `io`: the I/O implementation.
+    /// - `path`: the path.
+    /// - Returns: true when something is there.
     fn exists(io: std.Io, path: []const u8) bool {
         std.Io.Dir.cwd().access(io, path, .{}) catch return false;
         return true;
@@ -424,12 +446,18 @@ pub const Pty = struct {
     /// `cmd.exe`, which parses its arguments by rules of its own that
     /// `WindowsPty`'s quoting cannot guard: an `&` in one runs a second
     /// command.
+    ///
+    /// - `name`: the program's name or path.
+    /// - Returns: true for a batch file.
     fn isBatchFile(name: []const u8) bool {
         const extension = std.Io.Dir.path.extension(std.mem.trimEnd(u8, name, ". "));
         return std.ascii.eqlIgnoreCase(extension, ".bat") or std.ascii.eqlIgnoreCase(extension, ".cmd");
     }
 
     /// The `PATH` in `environ_map`, which Windows spells in any case.
+    ///
+    /// - `environ_map`: the environment.
+    /// - Returns: the `PATH`, or an empty one.
     fn pathOf(environ_map: *const std.process.Environ.Map) []const u8 {
         if (environ_map.get("PATH")) |path| return path;
         if (builtin.os.tag != .windows) return "";
@@ -507,6 +535,26 @@ test "pty finds a program on PATH" {
     try std.testing.expectEqualStrings("./tool", (try mod.Pty.findProgram(scratch, io, "./tool", "/bin")).?);
     try std.testing.expectEqualStrings("/bin/sh", (try mod.Pty.findProgram(scratch, io, "sh", "/nowhere::/bin")).?);
     try std.testing.expectEqual(@as(?[]const u8, null), try mod.Pty.findProgram(scratch, io, "no-such-program-here", "/bin"));
+
+    // A directory of that name (a checkout on `PATH`) is passed over.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "sh", .default_dir);
+    const checkouts = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}:/bin", .{tmp.sub_path});
+    try std.testing.expectEqualStrings("/bin/sh", (try mod.Pty.findProgram(scratch, io, "sh", checkouts)).?);
+}
+
+test "pty refuses strings that would not reach the program whole" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var environ_map = std.process.Environ.Map.init(allocator);
+    defer environ_map.deinit();
+    const size: mod.tty.TerminalSize = .{ .cols = 80, .rows = 24 };
+
+    try std.testing.expectError(error.TtyUnavailable, mod.Pty.init(allocator, std.testing.io, &.{ "/bin/sh", "--x\x00--y" }, &environ_map, null, size));
+    try std.testing.expectError(error.TtyUnavailable, mod.Pty.init(allocator, std.testing.io, &.{"/bin/sh"}, &environ_map, "/tmp\x00/x", size));
+    try environ_map.put("NAME", "x\x00PATH=/evil");
+    try std.testing.expectError(error.TtyUnavailable, mod.Pty.init(allocator, std.testing.io, &.{"/bin/sh"}, &environ_map, null, size));
 }
 
 test "pty knows a batch file however it is spelled" {

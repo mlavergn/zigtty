@@ -17,10 +17,8 @@ pub const CliLog = struct {
 
     /// Turns debug and info messages on or off.
     ///
-    /// Parameters:
     /// - `on`: true to write them.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn setVerbose(on: bool) void {
         verbose.store(on, .release);
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
@@ -29,13 +27,11 @@ pub const CliLog = struct {
     /// The executable's `std_options.logFn`: `std.log.defaultLog`, filtered,
     /// with a carriage return before each line feed.
     ///
-    /// Parameters:
     /// - `level`: the message's level.
     /// - `scope`: the message's scope.
     /// - `format`: the message's format.
     /// - `args`: its arguments.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
         if (!verbose.load(.acquire) and @backingInt(level) > @backingInt(std.log.Level.warn)) return;
         std.log.defaultLog(level, scope, format ++ "\r", args);

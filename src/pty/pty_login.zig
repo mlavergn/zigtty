@@ -22,7 +22,9 @@ const builtin = @import("builtin");
 pub const PtyLogin = struct {
     const Self = @This();
 
-    /// Most output kept: plenty for a page, a code and an error.
+    /// Most output kept: plenty for a page, a code and an error. Past it,
+    /// the first half (the page, its URL and code) and the latest lines
+    /// (the result) are kept, and the lines between them dropped.
     pub const max_output = 64 * 1024;
     /// Longest line `typeLine` sends: far past any code a sign-in asks for.
     pub const max_line_len = 4 * 1024;
@@ -64,14 +66,12 @@ pub const PtyLogin = struct {
     /// (a browser opener, a helper). Give it `TERM=dumb` in `environ_map` for
     /// the plainest output.
     ///
-    /// Parameters:
     /// - `allocator`: backs the run; stored.
     /// - `io`: IO capability for the child, the pseudoterminal and the reader task.
     /// - `argv`: the command and its arguments; a bare name is looked for on the environment's `PATH`. Borrowed for the spawn.
     /// - `environ_map`: the child's whole environment; borrowed for the spawn.
     /// - `cwd`: where it runs, or null for this process's directory.
-    ///
-    /// Return: the run, its CLI running; caller stores it, calls `start` once it has its final address, and `deinit` when done; `error.TtyUnavailable` when the CLI cannot be found or started, `error.OutOfMemory`.
+    /// - Returns: the run, its CLI running; caller stores it, calls `start` once it has its final address, and `deinit` when done; `error.TtyUnavailable` when the CLI cannot be found or started, `error.OutOfMemory`.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -96,10 +96,8 @@ pub const PtyLogin = struct {
     /// `kill_grace_ms`; on Windows its console closed, then its job ended),
     /// and frees the run.
     ///
-    /// Parameters:
     /// - `self`: the run; invalid afterwards.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         // Stop the CLI first, then join the reader, whose read ends once the
         // CLI is gone.
@@ -114,10 +112,8 @@ pub const PtyLogin = struct {
 
     /// Begins reading the CLI's output on a reader task, which reaps the CLI when it ends.
     ///
-    /// Parameters:
     /// - `self`: the run, at the address it keeps until `deinit` (the reader holds it).
-    ///
-    /// Return: nothing; `error.TtyUnavailable` when the reader task is refused (the caller still calls `deinit`, which stops the CLI).
+    /// - Returns: nothing; `error.TtyUnavailable` when the reader task is refused (the caller still calls `deinit`, which stops the CLI).
     pub fn start(self: *Self) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -127,13 +123,11 @@ pub const PtyLogin = struct {
 
     /// Types a line into the CLI, as a person pasting it and pressing Enter.
     ///
-    /// Parameters:
     /// - `self`: the run.
     /// - `line`: what to type; surrounding whitespace is dropped, and so are
     ///   its control bytes (a line break in it included), as a terminal drops
     ///   them from pasted text: a pasted code is one line, and never keys.
-    ///
-    /// Return: nothing; `error.EmptyInput` when nothing but whitespace and control bytes is left, `error.InputTooLong` past `max_line_len`, `error.TtyClosed` once the CLI has exited, `error.TtyUnavailable` when the write fails.
+    /// - Returns: nothing; `error.EmptyInput` when nothing but whitespace and control bytes is left, `error.InputTooLong` past `max_line_len`, `error.TtyClosed` once the CLI has exited, `error.TtyUnavailable` when the write fails.
     pub fn typeLine(self: *Self, line: []const u8) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -160,11 +154,9 @@ pub const PtyLogin = struct {
 
     /// Copies what the CLI has printed so far, as plain text.
     ///
-    /// Parameters:
     /// - `self`: the run.
     /// - `allocator`: allocates the copy.
-    ///
-    /// Return: the text, caller-owned; `error.OutOfMemory`.
+    /// - Returns: the text, caller-owned; `error.OutOfMemory`.
     pub fn textOwned(self: *Self, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -173,10 +165,8 @@ pub const PtyLogin = struct {
 
     /// Reports whether the CLI has ended, and how.
     ///
-    /// Parameters:
     /// - `self`: the run.
-    ///
-    /// Return: the end, `running` while it runs.
+    /// - Returns: the end, `running` while it runs.
     pub fn ended(self: *Self) mod.PtyLoginEnd {
         // No entry log: a getter, and `waitForEnd` polls it every `poll_ms`.
         self.mutex.lockUncancelable(self.io);
@@ -186,13 +176,11 @@ pub const PtyLogin = struct {
 
     /// Waits until the CLI's output says enough, or it ends, or time runs out.
     ///
-    /// Parameters:
     /// - `self`: the run.
     /// - `context`: forwarded to `ready`.
     /// - `ready`: whether the text so far holds what the caller waits for.
     /// - `timeout_ms`: the longest to wait.
-    ///
-    /// Return: true once `ready` says so; false when the CLI ended or time ran out first.
+    /// - Returns: true once `ready` says so; false when the CLI ended or time ran out first.
     pub fn waitForText(self: *Self, context: anytype, comptime ready: fn (@TypeOf(context), []const u8) bool, timeout_ms: u64) bool {
         var waited: u64 = 0;
         while (true) {
@@ -210,11 +198,9 @@ pub const PtyLogin = struct {
 
     /// Waits for the CLI to end, or for time to run out.
     ///
-    /// Parameters:
     /// - `self`: the run.
     /// - `timeout_ms`: the longest to wait.
-    ///
-    /// Return: how it ended; `running` when time ran out first.
+    /// - Returns: how it ended; `running` when time ran out first.
     pub fn waitForEnd(self: *Self, timeout_ms: u64) mod.PtyLoginEnd {
         var waited: u64 = 0;
         while (true) {
@@ -227,11 +213,9 @@ pub const PtyLogin = struct {
 
     /// Finds the text after a label on the same line, as a CLI prints `Label: value`.
     ///
-    /// Parameters:
     /// - `text`: the output.
     /// - `label`: what comes before the value.
-    ///
-    /// Return: the first word after the label, borrowed; null until a whole one follows it.
+    /// - Returns: the first word after the label, borrowed; null until a whole one follows it.
     pub fn wordAfter(text: []const u8, label: []const u8) ?[]const u8 {
         const at = std.mem.find(u8, text, label) orelse return null;
         const rest = std.mem.trimStart(u8, text[at + label.len ..], " \t");
@@ -241,11 +225,9 @@ pub const PtyLogin = struct {
 
     /// Finds the first whole URL that starts with a prefix.
     ///
-    /// Parameters:
     /// - `text`: the output.
     /// - `prefix`: how the URL starts (`https://`).
-    ///
-    /// Return: the URL, borrowed; null until a whole one is there.
+    /// - Returns: the URL, borrowed; null until a whole one is there.
     pub fn urlStarting(text: []const u8, prefix: []const u8) ?[]const u8 {
         const at = std.mem.find(u8, text, prefix) orelse return null;
         const rest = text[at..];
@@ -255,11 +237,9 @@ pub const PtyLogin = struct {
 
     /// Finds the last line that starts with one of a few words, for a failed sign-in's reason.
     ///
-    /// Parameters:
     /// - `text`: the output.
     /// - `starts`: what such a line begins with (`Error:`, `Login failed`).
-    ///
-    /// Return: the line, trimmed and borrowed; null when there is none.
+    /// - Returns: the line, trimmed and borrowed; null when there is none.
     pub fn lastLineStarting(text: []const u8, starts: []const []const u8) ?[]const u8 {
         var found: ?[]const u8 = null;
         var lines = std.mem.splitScalar(u8, text, '\n');
@@ -274,10 +254,8 @@ pub const PtyLogin = struct {
 
     /// Reads the CLI's output until it ends, then reaps it and records how it ended.
     ///
-    /// Parameters:
     /// - `self`: the run.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn readLoop(self: *Self) void {
         // SAFETY: filled by each read before the bytes it returns are used.
         var chunk: [read_chunk]u8 = undefined;
@@ -306,11 +284,9 @@ pub const PtyLogin = struct {
 
     /// Keeps a decoded event's text; the caller holds the mutex.
     ///
-    /// Parameters:
     /// - `self`: the run.
     /// - `event`: what the decoder saw.
-    ///
-    /// Return: nothing; propagates allocation failure, past the bound nothing is kept.
+    /// - Returns: nothing; propagates allocation failure, past the bound nothing is kept.
     fn absorb(self: *Self, event: mod.vt.VtEvent) std.mem.Allocator.Error!void {
         const kept: []const u8 = switch (event) {
             .text => |text| text: {
@@ -328,19 +304,45 @@ pub const PtyLogin = struct {
             .tab => " ",
             // A repaint (ConPTY's, or a CLI's own) moves the cursor instead
             // of writing line feeds and spaces: a move to another row ends
-            // the line, and a skip along it (or a run erased) is a gap.
+            // the line, and a skip along it (or a run erased) is a gap. A
+            // move to the first column is a carriage return: how a spinner
+            // or progress line redraws itself (`ESC[2K ESC[1G`).
             .csi => |csi| if (csi.private != null) return else switch (csi.final) {
                 'A', 'B', 'E', 'F', 'H', 'f', 'd' => row: {
                     self.rewind = false;
                     break :row self.separator('\n');
                 },
+                'G' => if (csi.param(0, 1) == 1) {
+                    self.rewind = true;
+                    return;
+                } else self.separator(' '),
                 'C', 'X' => self.separator(' '),
                 else => return,
             },
             else => return,
         };
+        self.makeRoom(kept.len);
         const room = max_output -| self.text.items.len;
         try self.text.appendSlice(self.allocator, kept[0..@min(room, kept.len)]);
+    }
+
+    /// Drops whole lines after the first half of the text until `len`
+    /// more bytes fit within `max_output`, so both the page a sign-in opens
+    /// with and its latest lines are kept.
+    ///
+    /// - `self`: the run.
+    /// - `len`: the bytes about to be added.
+    fn makeRoom(self: *Self, len: usize) void {
+        const items = self.text.items;
+        if (items.len + len <= max_output) return;
+        const half = max_output / 2;
+        if (items.len <= half) return;
+        // From the start of the line the first half ends in, to the end of
+        // the line the excess ends in: a line is kept whole or not at all.
+        const from = if (std.mem.findScalarLast(u8, items[0..half], '\n')) |at| at + 1 else half;
+        const excess = items.len + len - max_output;
+        const to = if (std.mem.findScalarPos(u8, items, @min(from + excess, items.len), '\n')) |at| at + 1 else items.len;
+        self.text.replaceRangeAssumeCapacity(from, to - from, &.{});
     }
 
     /// Drops the text's last line, which a carriage return has the CLI
@@ -353,6 +355,10 @@ pub const PtyLogin = struct {
 
     /// What a cursor move adds to the text: `byte`, unless the text is
     /// empty or already ends with it (or, for a space, with a line break).
+    ///
+    /// - `self`: the sign-in.
+    /// - `byte`: a line break or a space.
+    /// - Returns: `byte` as a slice, or an empty one.
     fn separator(self: *const Self, byte: u8) []const u8 {
         const items = self.text.items;
         if (items.len == 0) return "";
@@ -399,6 +405,41 @@ test "a carriage return has the next text replace the line, and CR LF still ends
     try login.decoder.decode("Error: denied\r\n", &login, mod.PtyLogin.absorb);
     try std.testing.expectEqualStrings("visit https://example.com/x\nError: denied\n", login.text.items);
     try std.testing.expectEqualStrings("Error: denied", mod.PtyLogin.lastLineStarting(login.text.items, &.{"Error:"}).?);
+}
+
+test "a spinner that redraws by moving to the first column replaces its line" {
+    const allocator = std.testing.allocator;
+    // Only the decoder and the text are used.
+    var login: mod.PtyLogin = .{ .allocator = allocator, .io = std.testing.io, .pty = undefined, .decoder = try mod.vt.VtDecoder.init() };
+    defer login.text.deinit(allocator);
+    defer login.decoder.deinit();
+
+    // As Node's `cursorTo(0)` redraws: erase the line, column 1, the next frame.
+    try login.decoder.decode("visit https://example.com/x\r\n- Waiting", &login, mod.PtyLogin.absorb);
+    try login.decoder.decode("\x1b[2K\x1b[1G\\ Waiting\x1b[2K\x1b[G", &login, mod.PtyLogin.absorb);
+    try login.decoder.decode("Error: denied\n", &login, mod.PtyLogin.absorb);
+    try std.testing.expectEqualStrings("visit https://example.com/x\nError: denied\n", login.text.items);
+}
+
+test "a sign-in past its bound keeps its first page and its latest lines" {
+    const allocator = std.testing.allocator;
+    // Only the decoder and the text are used.
+    var login: mod.PtyLogin = .{ .allocator = allocator, .io = std.testing.io, .pty = undefined, .decoder = try mod.vt.VtDecoder.init() };
+    defer login.text.deinit(allocator);
+    defer login.decoder.deinit();
+
+    try login.decoder.decode("visit https://example.com/x\n", &login, mod.PtyLogin.absorb);
+    const filler = "waiting for the browser to sign in\n";
+    for (0..mod.PtyLogin.max_output / filler.len * 2) |_| try login.decoder.decode(filler, &login, mod.PtyLogin.absorb);
+    try login.decoder.decode("Error: denied\n", &login, mod.PtyLogin.absorb);
+
+    const text = login.text.items;
+    try std.testing.expect(text.len <= mod.PtyLogin.max_output);
+    try std.testing.expectEqualStrings("https://example.com/x", mod.PtyLogin.urlStarting(text, "https://").?);
+    try std.testing.expectEqualStrings("Error: denied", mod.PtyLogin.lastLineStarting(text, &.{"Error:"}).?);
+    // Whole lines only: every line kept is one the CLI wrote.
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| try std.testing.expect(std.mem.eql(u8, line, filler[0 .. filler.len - 1]) or std.mem.startsWith(u8, line, "visit") or std.mem.startsWith(u8, line, "Error"));
 }
 
 test "a label's word, a URL and an error line are read out of a CLI's text" {

@@ -21,13 +21,11 @@ pub const VtCsi = struct {
 
     /// Constructs a decoded sequence.
     ///
-    /// Parameters:
     /// - `final`: the final byte naming the operation.
     /// - `private`: the private-marker byte, or null.
     /// - `intermediate`: the intermediate byte, or null.
     /// - `params`: the numeric parameters; borrowed.
-    ///
-    /// Return: the sequence.
+    /// - Returns: the sequence.
     pub fn init(final: u8, private: ?u8, intermediate: ?u8, params: []const u16) !Self {
         const self = Self{ .final = final, .private = private, .intermediate = intermediate, .params = params };
         return self;
@@ -35,22 +33,18 @@ pub const VtCsi = struct {
 
     /// Releases nothing; a sequence borrows its parameters.
     ///
-    /// Parameters:
     /// - `self`: the sequence.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         _ = self;
     }
 
     /// Returns a parameter, substituting `fallback` when it is absent or zero.
     ///
-    /// Parameters:
     /// - `self`: the sequence.
     /// - `index`: zero-based parameter position.
     /// - `fallback`: value to use when the parameter is absent or zero.
-    ///
-    /// Return: the parameter, or `fallback`.
+    /// - Returns: the parameter, or `fallback`.
     pub fn param(self: *const Self, index: usize, fallback: u16) u16 {
         // VT parameters are 1-based and an omitted or zero parameter means
         // "use the default", so callers almost never want the raw value.
@@ -60,12 +54,10 @@ pub const VtCsi = struct {
 
     /// Returns a parameter exactly as received, including zero.
     ///
-    /// Parameters:
     /// - `self`: the sequence.
     /// - `index`: zero-based parameter position.
     /// - `fallback`: value to use when the parameter is absent.
-    ///
-    /// Return: the raw parameter, or `fallback` when absent.
+    /// - Returns: the raw parameter, or `fallback` when absent.
     pub fn rawParam(self: *const Self, index: usize, fallback: u16) u16 {
         // For the few operations where zero is meaningful rather than a
         // request for the default: `ESC[0J` erases forward, `ESC[0m` resets.

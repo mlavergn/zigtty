@@ -49,10 +49,8 @@ pub const SerialLineEnding = enum {
 
     /// The bytes it is on the wire.
     ///
-    /// Parameters:
     /// - `self`: the line ending.
-    ///
-    /// Return: the bytes; static.
+    /// - Returns: the bytes; static.
     pub fn bytes(self: Self) []const u8 {
         return switch (self) {
             .cr => "\r",
@@ -126,15 +124,13 @@ pub const SerialPort = struct {
     /// Opens a device, puts a tty in raw mode at `options.baud`, and discards
     /// whatever it had buffered before.
     ///
-    /// Parameters:
     /// - `io`: IO capability, for telling a tty from anything else.
     /// - `path`: the device, e.g. `/dev/cu.usbserial-210`; borrowed.
     /// - `options`: line rate, timeouts and line ending.
-    ///
-    /// Return: the open port; the caller `deinit`s it. Propagates open and
-    /// termios failures (`error.FileNotFound` for a missing device);
-    /// `error.UnsupportedBaudRate` for a rate Linux cannot name,
-    /// `error.BaudRateRejected` when macOS's driver refuses one.
+    /// - Returns: the open port; the caller `deinit`s it. Propagates open and
+    ///   termios failures (`error.FileNotFound` for a missing device);
+    ///   `error.UnsupportedBaudRate` for a rate Linux cannot name,
+    ///   `error.BaudRateRejected` when the driver refuses one.
     pub fn init(io: std.Io, path: []const u8, options: SerialOptions) !Self {
         log.debug("{s}:{d} :: {s} {s}", .{ @src().file, @src().line, @src().fn_name, path });
 
@@ -160,23 +156,19 @@ pub const SerialPort = struct {
 
     /// Closes the port.
     ///
-    /// Parameters:
     /// - `self`: the port; invalid afterwards.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         _ = std.posix.system.close(self.handle);
     }
 
     /// Writes all of `bytes`, waiting whenever the device's buffer is full.
     ///
-    /// Parameters:
     /// - `self`: the port.
     /// - `bytes`: the data.
-    ///
-    /// Return: nothing; `error.WriteFailed` when the device refuses,
-    /// `error.Timeout` when it takes nothing for `write_timeout_ms` (part of
-    /// `bytes` may have gone).
+    /// - Returns: nothing; `error.WriteFailed` when the device refuses,
+    ///   `error.Timeout` when it takes nothing for `write_timeout_ms` (part of
+    ///   `bytes` may have gone).
     pub fn writeAll(self: *const Self, bytes: []const u8) !void {
         const timeout_ms: i32 = if (self.write_timeout_ms == 0) -1 else std.math.lossyCast(i32, self.write_timeout_ms);
         var sent: usize = 0;
@@ -202,12 +194,10 @@ pub const SerialPort = struct {
     /// carriage return, as a terminal sends it) as the device's
     /// `line_ending`.
     ///
-    /// Parameters:
     /// - `self`: the port.
     /// - `bytes`: the keys typed.
-    ///
-    /// Return: nothing; `error.WriteFailed` when the device refuses,
-    /// `error.Timeout` when it stops taking bytes (`writeAll`).
+    /// - Returns: nothing; `error.WriteFailed` when the device refuses,
+    ///   `error.Timeout` when it stops taking bytes (`writeAll`).
     pub fn writeTyped(self: *const Self, bytes: []const u8) !void {
         if (self.line_ending == .cr) return self.writeAll(bytes);
         var rest = bytes;
@@ -221,12 +211,10 @@ pub const SerialPort = struct {
 
     /// Returns whatever has arrived, without waiting.
     ///
-    /// Parameters:
     /// - `self`: the port.
     /// - `buffer`: where the bytes go.
-    ///
-    /// Return: the filled prefix of `buffer`, empty when nothing has arrived;
-    /// `error.ReadFailed` when the device refuses.
+    /// - Returns: the filled prefix of `buffer`, empty when nothing has arrived;
+    ///   `error.ReadFailed` when the device refuses.
     pub fn readAvailable(self: *const Self, buffer: []u8) ![]u8 {
         return buffer[0 .. try self.readNow(buffer) orelse 0];
     }
@@ -234,13 +222,11 @@ pub const SerialPort = struct {
     /// Reads whatever has arrived, waiting for at least one byte, or for
     /// `read_timeout_ms` when it is set.
     ///
-    /// Parameters:
     /// - `self`: the port.
     /// - `buffer`: where the bytes go.
-    ///
-    /// Return: the bytes read, 0 once the other end has gone;
-    /// `error.Timeout` when nothing arrives in time, `error.ReadFailed` when
-    /// the device refuses.
+    /// - Returns: the bytes read, 0 once the other end has gone;
+    ///   `error.Timeout` when nothing arrives in time, `error.ReadFailed` when
+    ///   the device refuses.
     pub fn read(self: *const Self, buffer: []u8) !usize {
         const timeout: i32 = if (self.read_timeout_ms == 0) -1 else @intCast(@min(self.read_timeout_ms, std.math.maxInt(i32)));
         while (true) {
@@ -256,13 +242,11 @@ pub const SerialPort = struct {
     /// a device at the wrong rate dribbles framing errors, and telling that
     /// from silence takes more than one read.
     ///
-    /// Parameters:
     /// - `self`: the port.
     /// - `buffer`: where the bytes go; the read stops early when it fills.
     /// - `window_ms`: how long to listen.
-    ///
-    /// Return: the filled prefix of `buffer`; `error.ReadFailed` when the
-    /// device refuses.
+    /// - Returns: the filled prefix of `buffer`; `error.ReadFailed` when the
+    ///   device refuses.
     pub fn readFor(self: *const Self, buffer: []u8, window_ms: u32) ![]u8 {
         const start = std.Io.Clock.awake.now(self.io);
         const window_ns: i128 = @as(i128, window_ms) * std.time.ns_per_ms;
@@ -289,11 +273,9 @@ pub const SerialPort = struct {
     /// Picks the wrong one when several adapters are attached: pass the
     /// device explicitly when it is known.
     ///
-    /// Parameters:
     /// - `io`: IO capability, for listing `/dev`.
     /// - `buffer`: where the path goes.
-    ///
-    /// Return: the path within `buffer`, or null when nothing matches.
+    /// - Returns: the path within `buffer`, or null when nothing matches.
     pub fn findUsb(io: std.Io, buffer: []u8) !?[]const u8 {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -304,7 +286,10 @@ pub const SerialPort = struct {
 
     /// `findUsb`'s search, over any directory standing in for `/dev`.
     ///
-    /// Return: `/dev/` and the best entry's name, within `buffer`, or null.
+    /// - `io`: the I/O implementation.
+    /// - `dir`: the directory searched.
+    /// - `buffer`: holds the path returned.
+    /// - Returns: `/dev/` and the best entry's name, within `buffer`, or null.
     fn matchUsb(io: std.Io, dir: std.Io.Dir, buffer: []u8) !?[]const u8 {
         // One pass, keeping the lowest match per prefix.
         var best: [usb_prefixes.len]?[]const u8 = @splat(null);
@@ -330,7 +315,7 @@ pub const SerialPort = struct {
     /// Orders device names as a person would: runs of digits by their value,
     /// everything else byte by byte.
     ///
-    /// Return: how `a` sorts against `b`.
+    /// - Returns: how `a` sorts against `b`.
     fn naturalOrder(a: []const u8, b: []const u8) std.math.Order {
         var i: usize = 0;
         var j: usize = 0;
@@ -356,6 +341,10 @@ pub const SerialPort = struct {
     }
 
     /// Where the run of digits starting at `start` ends.
+    ///
+    /// - `text`: the text.
+    /// - `start`: where the digits start.
+    /// - Returns: the index past the last digit.
     fn digitsEnd(text: []const u8, start: usize) usize {
         var end = start;
         while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
@@ -363,19 +352,31 @@ pub const SerialPort = struct {
     }
 
     /// The handle as a `std.Io.File`, opened non-blocking.
+    ///
+    /// - `self`: the port.
+    /// - Returns: the file.
     fn file(self: *const Self) std.Io.File {
         return .{ .handle = self.handle, .flags = .{ .nonblocking = true } };
     }
 
     /// Reads once, without waiting.
     ///
-    /// Return: the count (0 at the end), or null when nothing has arrived;
-    /// `error.ReadFailed` when the device refuses.
+    /// - `self`: the port.
+    /// - `buffer`: where the bytes go.
+    /// - Returns: the count (0 at the end), or null when nothing has arrived;
+    ///   `error.ReadFailed` when the device refuses.
     fn readNow(self: *const Self, buffer: []u8) !?usize {
         const rc = std.posix.system.read(self.handle, buffer.ptr, buffer.len);
         switch (std.posix.errno(rc)) {
             .SUCCESS => return @intCast(rc),
             .AGAIN, .INTR => return null,
+            // The device has gone (a USB adapter unplugged, the line hung
+            // up): the end, as a terminal's EIO is in `RawTerminal` and
+            // `PosixPty`, not a failure.
+            .IO, .NXIO => {
+                log.info("{s} has gone", .{self.path});
+                return 0;
+            },
             else => |err| {
                 log.warn("could not read {s} [{t}]", .{ self.path, err });
                 return error.ReadFailed;
@@ -385,8 +386,11 @@ pub const SerialPort = struct {
 
     /// Waits until the port is ready for `events`.
     ///
-    /// Return: true when ready (or hung up, which a read then reports), false
-    /// when `timeout_ms` passed first; -1 waits for as long as it takes.
+    /// - `self`: the port.
+    /// - `events`: the `poll` events to wait for.
+    /// - `timeout_ms`: the longest to wait.
+    /// - Returns: true when ready (or hung up, which a read then reports), false
+    ///   when `timeout_ms` passed first; -1 waits for as long as it takes.
     fn wait(self: *const Self, events: i16, timeout_ms: i32) !bool {
         var fds = [_]std.posix.pollfd{.{ .fd = self.handle, .events = events, .revents = 0 }};
         return try std.posix.poll(&fds, timeout_ms) != 0;
@@ -394,17 +398,27 @@ pub const SerialPort = struct {
 
     /// Puts the line in raw mode at `baud`.
     ///
-    /// Return: nothing; propagates termios failures,
-    /// `error.UnsupportedBaudRate`, `error.BaudRateRejected`.
+    /// - `self`: the port.
+    /// - `baud`: the rate, or null to leave it as it is.
+    /// - Returns: nothing; propagates termios failures,
+    ///   `error.UnsupportedBaudRate`, `error.BaudRateRejected`.
     fn configure(self: *const Self, baud: ?u32) !void {
-        const settings = Self.lineSettings(try std.posix.tcgetattr(self.handle));
+        const settings = Self.lineSettings(try mod.tty.TerminalAttributes.get(self.handle));
 
         const rate = baud orelse {
-            try std.posix.tcsetattr(self.handle, .NOW, settings);
+            try mod.tty.TerminalAttributes.set(self.handle, .NOW, settings);
             return;
         };
+        // `B0` is no rate: it hangs the line up (drops DTR).
+        if (rate == 0) return error.UnsupportedBaudRate;
         if (Self.standardSpeed(rate)) |speed| {
-            try std.posix.tcsetattr(self.handle, .NOW, Self.withSpeed(settings, speed));
+            mod.tty.TerminalAttributes.set(self.handle, .NOW, Self.withSpeed(settings, speed)) catch |err| switch (err) {
+                error.SettingsRejected => {
+                    log.warn("the driver refused {d} baud on {s}", .{ rate, self.path });
+                    return error.BaudRateRejected;
+                },
+                else => return err,
+            };
             return;
         }
         if (builtin.os.tag != .macos) {
@@ -413,7 +427,7 @@ pub const SerialPort = struct {
         }
         // The line settings first: `tcsetattr` would overwrite a rate the
         // ioctl set before it.
-        try std.posix.tcsetattr(self.handle, .NOW, settings);
+        try mod.tty.TerminalAttributes.set(self.handle, .NOW, settings);
         const speed: c_ulong = rate;
         if (Darwin.ioctl(self.handle, Darwin.set_speed, &speed) != 0) {
             log.warn("the driver refused {d} baud on {s}", .{ rate, self.path });
@@ -433,6 +447,9 @@ pub const SerialPort = struct {
     /// A device's line, from its current settings: a terminal's raw mode,
     /// and beyond it no flow control of any kind, one stop bit, no modem
     /// lines, and the receiver on.
+    ///
+    /// - `current`: the line's settings.
+    /// - Returns: the device's settings.
     fn lineSettings(current: std.posix.termios) std.posix.termios {
         var settings = mod.tty.RawTerminal.rawSettings(current);
         settings.iflag.IXOFF = false;
@@ -461,6 +478,10 @@ pub const SerialPort = struct {
     }
 
     /// `settings` at a rate the platform names (`standardSpeed`).
+    ///
+    /// - `settings`: the line's settings.
+    /// - `speed`: the `termios` rate constant.
+    /// - Returns: `settings` at that rate.
     fn withSpeed(settings: std.posix.termios, speed: std.posix.speed_t) std.posix.termios {
         var rated = settings;
         rated.ispeed = speed;
@@ -480,7 +501,8 @@ pub const SerialPort = struct {
     /// matched. macOS's names stop at 230400: anything faster goes through
     /// `IOSSIOSPEED`.
     ///
-    /// Return: the constant, or null when the platform has none.
+    /// - `baud`: the rate.
+    /// - Returns: the constant, or null when the platform has none.
     fn standardSpeed(baud: u32) ?std.posix.speed_t {
         // Parsing every name at comptime outruns the default quota.
         @setEvalBranchQuota(10_000);

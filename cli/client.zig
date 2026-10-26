@@ -35,15 +35,35 @@ const LocalSession = struct {
     }
 
     /// Where the client's keys and sizes go.
+    ///
+    /// - `self`: the session, which must stay at one address while the
+    ///   remote is in use.
+    /// - Returns: the remote.
     fn remote(self: *Self) mod.TtyRemote {
         return .{ .context = self, .inputFn = Self.input, .resizeFn = Self.resize };
     }
 
+    /// Writes typed keys to the program (`TtyRemote.inputFn`).
+    ///
+    /// - `context`: the session.
+    /// - `bytes`: the keys.
+    /// - Returns: nothing; propagates the terminal's failure.
     fn input(context: *anyopaque, bytes: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(context));
-        return self.pty.write(bytes);
+        // A program that reads nothing loses the keys, not the session:
+        // `attach` would end it on an error.
+        self.pty.write(bytes) catch |err| {
+            // POSIX only: Windows's writes have no such bound.
+            const failure: anyerror = err;
+            if (failure != error.Timeout) return err;
+        };
     }
 
+    /// Passes a new size on to the program's terminal (`TtyRemote.resizeFn`).
+    ///
+    /// - `context`: the session.
+    /// - `cols`, `rows`: the size.
+    /// - Returns: nothing; never fails.
     fn resize(context: *anyopaque, cols: u16, rows: u16) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(context));
         self.pty.resize(cols, rows);
@@ -65,38 +85,34 @@ pub const Client = struct {
 
     /// Constructs a client bound to the process capabilities.
     ///
-    /// Parameters:
     /// - `allocator`: allocator for the pseudo-terminal's scratch.
     /// - `io`: IO interface for the terminal and the pump.
     /// - `environ`: this process's environment, which the program inherits.
-    ///
-    /// Return: an initialized `Client`; the error union is reserved for the
-    /// lifecycle convention and yields no error today.
+    /// - Returns: an initialized `Client`; the error union is reserved for the
+    ///   lifecycle convention and yields no error today.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ) !Self {
-        return Self{ .allocator = allocator, .io = io, .environ = environ };
+        log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
+        const self = Self{ .allocator = allocator, .io = io, .environ = environ };
+        return self;
     }
 
     /// Releases the client.
     ///
-    /// Parameters:
     /// - `self`: the client to tear down.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         _ = self;
     }
 
     /// Does what the command line asked for.
     ///
-    /// Parameters:
     /// - `self`: the client.
     /// - `writer`: stdout.
     /// - `command`: the parsed command.
     /// - `term`: this terminal's type, for a program's `TERM`.
-    ///
-    /// Return: the exit status to leave with; propagates what the command
-    /// failed with (`error.NoDevice`, `error.NotATerminal`,
-    /// `error.SerialUnsupported` on Windows, and the library's).
+    /// - Returns: the exit status to leave with; propagates what the command
+    ///   failed with (`error.NoDevice`, `error.NotATerminal`,
+    ///   `error.SerialUnsupported` on Windows, and the library's).
     pub fn execute(self: *const Self, writer: *std.Io.Writer, command: cli.CliCommand, term: []const u8) !u8 {
         log.debug("{s}:{d} :: {s} {t}", .{ @src().file, @src().line, @src().fn_name, command });
 
@@ -108,15 +124,16 @@ pub const Client = struct {
             },
             .shell => |argv| {
                 const code = try self.run(writer, argv, term) orelse return 1;
-                return @truncate(@as(u32, @bitCast(code)));
+                // Windows's codes are 32 bits (0xC0000005 for a crash): one a
+                // byte cannot hold is a failure, never what its low byte says.
+                return std.math.cast(u8, code) orelse 1;
             },
             .serial => |args| {
                 if (builtin.os.tag == .windows) return error.SerialUnsupported else {
                     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
                     var console = try cli.SerialConsole.init(self.io, args.device, &path_buffer, args.baud);
                     defer console.deinit();
-                    try console.run(writer);
-                    return 0;
+                    return console.run(writer);
                 }
             },
             .screen => |args| {
@@ -135,11 +152,9 @@ pub const Client = struct {
 
     /// What to tell the operator about a failure `execute` returned.
     ///
-    /// Parameters:
     /// - `err`: the failure.
-    ///
-    /// Return: a sentence for stderr; the error's name for one it does not
-    /// know.
+    /// - Returns: a sentence for stderr; the error's name for one it does not
+    ///   know.
     pub fn describe(err: anyerror) []const u8 {
         return switch (err) {
             error.NoDevice => "no USB-serial adapter found; name the device (zigtty serial /dev/cu.usbserial-210)",
@@ -156,16 +171,14 @@ pub const Client = struct {
 
     /// Runs `command`, or the login shell, in this terminal.
     ///
-    /// Parameters:
     /// - `self`: the client.
     /// - `writer`: destination for the detach hint; flushed before the
     ///   program starts.
     /// - `command`: the program and its arguments, or null for the login
     ///   shell.
     /// - `term`: this terminal's type, for the program's `TERM`.
-    ///
-    /// Return: the program's exit status, or null when it was detached or a
-    /// signal ended it; propagates `Pty.spawn` and terminal failures.
+    /// - Returns: the program's exit status, or null when it was detached or a
+    ///   signal ended it; propagates `Pty.spawn` and terminal failures.
     pub fn run(self: *const Self, writer: *std.Io.Writer, command: ?[]const []const u8, term: []const u8) !?i32 {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 

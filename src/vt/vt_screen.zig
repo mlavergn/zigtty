@@ -17,16 +17,12 @@ const EraseExtent = enum {
 
     /// Maps an erase sequence's raw parameter to an extent.
     ///
-    /// Parameters:
     /// - `value`: the raw parameter, zero included.
-    ///
-    /// Return: the extent; unrecognised values erase forward.
+    /// - Returns: the extent; unrecognised values erase forward.
     fn fromParam(value: u16) EraseExtent {
         return switch (value) {
             1 => .toStart,
-            // 3 is "display and scrollback"; there is no scrollback here, so it
-            // is the same as 2.
-            2, 3 => .all,
+            2 => .all,
             else => .toEnd,
         };
     }
@@ -94,12 +90,10 @@ pub const VtScreen = struct {
 
     /// Creates a blank screen of the given size.
     ///
-    /// Parameters:
     /// - `allocator`: backs the grid; must outlive the screen.
     /// - `columns`: visible columns; clamped to `1..max_dimension`.
     /// - `rows`: visible rows; clamped to `1..max_dimension`.
-    ///
-    /// Return: a blank screen; `error.OutOfMemory`.
+    /// - Returns: a blank screen; `error.OutOfMemory`.
     pub fn init(allocator: std.mem.Allocator, columns: u16, rows: u16) std.mem.Allocator.Error!Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -115,10 +109,8 @@ pub const VtScreen = struct {
 
     /// Releases the grid.
     ///
-    /// Parameters:
     /// - `self`: the screen to tear down.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         self.decoder.deinit();
         self.allocator.free(self.cells);
@@ -126,23 +118,19 @@ pub const VtScreen = struct {
 
     /// Paints a chunk of terminal output onto the screen.
     ///
-    /// Parameters:
     /// - `self`: the screen to paint on.
     /// - `bytes`: raw terminal output; may split a sequence or character.
-    ///
-    /// Return: nothing; never fails today (the decoder's callback cannot).
+    /// - Returns: nothing; never fails today (the decoder's callback cannot).
     pub fn write(self: *Self, bytes: []const u8) std.mem.Allocator.Error!void {
         try self.decoder.decode(bytes, self, apply);
     }
 
     /// Changes the screen's size, keeping the top-left content that still fits.
     ///
-    /// Parameters:
     /// - `self`: the screen to resize.
     /// - `columns`: new column count; clamped as in `init`.
     /// - `rows`: new row count; clamped as in `init`.
-    ///
-    /// Return: nothing; `error.OutOfMemory`, leaving the previous size intact.
+    /// - Returns: nothing; `error.OutOfMemory`, leaving the previous size intact.
     pub fn resize(self: *Self, columns: u16, rows: u16) std.mem.Allocator.Error!void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -173,21 +161,17 @@ pub const VtScreen = struct {
 
     /// Renders the visible screen as text.
     ///
-    /// Parameters:
     /// - `self`: the screen to render.
     /// - `allocator`: owns the returned text.
-    ///
-    /// Return: `\n`-separated UTF-8 lines with trailing blanks trimmed, caller-owned; `error.OutOfMemory`.
+    /// - Returns: `\n`-separated UTF-8 lines with trailing blanks trimmed, caller-owned; `error.OutOfMemory`.
     pub fn renderOwned(self: *const Self, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         return self.render(allocator) catch error.OutOfMemory;
     }
 
     /// Blanks the whole screen and homes the cursor.
     ///
-    /// Parameters:
     /// - `self`: the screen to clear.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn clear(self: *Self) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -198,11 +182,9 @@ pub const VtScreen = struct {
 
     /// Renders the visible screen as text; `renderOwned` maps its failures.
     ///
-    /// Parameters:
     /// - `self`: the screen to render.
     /// - `allocator`: owns the returned text.
-    ///
-    /// Return: the rendered text, caller-owned; propagates allocation and writer failures.
+    /// - Returns: the rendered text, caller-owned; propagates allocation and writer failures.
     fn render(self: *const Self, allocator: std.mem.Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
@@ -240,12 +222,10 @@ pub const VtScreen = struct {
 
     /// Allocates a grid filled with blanks.
     ///
-    /// Parameters:
     /// - `self`: the screen whose allocator owns the grid.
     /// - `columns`: column count.
     /// - `rows`: row count.
-    ///
-    /// Return: the grid, owned by `self.allocator`; propagates allocation failure.
+    /// - Returns: the grid, owned by `self.allocator`; propagates allocation failure.
     fn blankGrid(self: *const Self, columns: u16, rows: u16) std.mem.Allocator.Error![]u21 {
         const cells = try self.allocator.alloc(u21, @as(usize, columns) * rows);
         @memset(cells, blank);
@@ -254,10 +234,8 @@ pub const VtScreen = struct {
 
     /// Measures a row up to its last non-blank cell.
     ///
-    /// Parameters:
     /// - `line`: the row's cells.
-    ///
-    /// Return: the length without trailing blanks; zero for a blank row.
+    /// - Returns: the length without trailing blanks; zero for a blank row.
     fn trimmedLength(line: []const u21) usize {
         var end = line.len;
         while (end > 0 and line[end - 1] == blank) end -= 1;
@@ -266,11 +244,9 @@ pub const VtScreen = struct {
 
     /// Applies one decoded event to the screen; the decoder's `emit` callback.
     ///
-    /// Parameters:
     /// - `self`: the screen to paint on.
     /// - `event`: the decoded event.
-    ///
-    /// Return: nothing; never fails, the error union is the callback's.
+    /// - Returns: nothing; never fails, the error union is the callback's.
     fn apply(self: *Self, event: mod.VtEvent) std.mem.Allocator.Error!void {
         switch (event) {
             .text => |text| self.putText(text),
@@ -278,8 +254,9 @@ pub const VtScreen = struct {
             // A carriage return is the workhorse of in-place repainting: it
             // returns to column zero so the same row can be written again.
             .carriageReturn => self.cursor_column = 0,
-            .backspace => if (self.cursor_column > 0) {
-                self.cursor_column -= 1;
+            .backspace => {
+                self.leaveWrap();
+                if (self.cursor_column > 0) self.cursor_column -= 1;
             },
             .tab => self.tab(),
             .csi => |csi| self.applyCsi(csi),
@@ -291,11 +268,9 @@ pub const VtScreen = struct {
 
     /// Writes a run of printable text at the cursor.
     ///
-    /// Parameters:
     /// - `self`: the screen to write on.
     /// - `text`: the run; may begin or end mid-character.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn putText(self: *Self, text: []const u8) void {
         var rest = text;
 
@@ -356,21 +331,17 @@ pub const VtScreen = struct {
 
     /// Reports whether a byte continues a UTF-8 character (`10xxxxxx`).
     ///
-    /// Parameters:
     /// - `byte`: the byte to classify.
-    ///
-    /// Return: true for a continuation byte.
+    /// - Returns: true for a continuation byte.
     fn isContinuation(byte: u8) bool {
         return byte & 0xc0 == 0x80;
     }
 
     /// Writes one character at the cursor and advances it.
     ///
-    /// Parameters:
     /// - `self`: the screen to write on.
     /// - `codepoint`: the character to write.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn putCodepoint(self: *Self, codepoint: u21) void {
         // Every character takes one column: wrong for double-width ranges, right
         // for the Latin text, box drawing and symbols a CLI actually emits.
@@ -387,13 +358,12 @@ pub const VtScreen = struct {
 
     /// Moves the cursor down one row, scrolling at the bottom.
     ///
-    /// Parameters:
     /// - `self`: the screen to move on.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn lineFeed(self: *Self) void {
         // The column is left alone: a pseudoterminal turns `\n` into `\r\n`, so
         // the return arrives as its own event and homing here would do it twice.
+        self.leaveWrap();
         if (self.cursor_row + 1 < self.rows) {
             self.cursor_row += 1;
             return;
@@ -401,12 +371,19 @@ pub const VtScreen = struct {
         self.scrollUp(1);
     }
 
+    /// Ends a deferred wrap: the cursor moves from the final column, where
+    /// the last character went, not from past it. Every move but a carriage
+    /// return (which homes it anyway) and the absolute ones starts here.
+    ///
+    /// - `self`: the screen.
+    fn leaveWrap(self: *Self) void {
+        self.cursor_column = @min(self.cursor_column, self.columns - 1);
+    }
+
     /// Advances the cursor to the next tab stop.
     ///
-    /// Parameters:
     /// - `self`: the screen to move on.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn tab(self: *Self) void {
         const next = (self.cursor_column / tab_width + 1) * tab_width;
         self.cursor_column = @min(next, self.columns - 1);
@@ -414,11 +391,9 @@ pub const VtScreen = struct {
 
     /// Moves every row up, blanking the rows that enter at the bottom.
     ///
-    /// Parameters:
     /// - `self`: the screen to scroll.
     /// - `count`: rows to scroll by; at or beyond the height clears the screen.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn scrollUp(self: *const Self, count: u16) void {
         if (count >= self.rows) {
             @memset(self.cells, blank);
@@ -432,11 +407,9 @@ pub const VtScreen = struct {
 
     /// Moves every row down, blanking the rows that enter at the top.
     ///
-    /// Parameters:
     /// - `self`: the screen to scroll.
     /// - `count`: rows to scroll by; at or beyond the height clears the screen.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn scrollDown(self: *const Self, count: u16) void {
         if (count >= self.rows) {
             @memset(self.cells, blank);
@@ -450,11 +423,9 @@ pub const VtScreen = struct {
 
     /// Applies a two-byte escape sequence.
     ///
-    /// Parameters:
     /// - `self`: the screen to act on.
     /// - `final`: the sequence's final byte.
-    ///
-    /// Return: nothing; unrecognised escapes are ignored.
+    /// - Returns: nothing; unrecognised escapes are ignored.
     fn applyEscape(self: *Self, final: u8) void {
         switch (final) {
             // RIS: reset to initial state.
@@ -471,10 +442,9 @@ pub const VtScreen = struct {
             // IND: down one row, scrolling at the bottom.
             'D' => self.lineFeed(),
             // RI: up one row, scrolling at the top.
-            'M' => if (self.cursor_row > 0) {
-                self.cursor_row -= 1;
-            } else {
-                self.scrollDown(1);
+            'M' => {
+                self.leaveWrap();
+                if (self.cursor_row > 0) self.cursor_row -= 1 else self.scrollDown(1);
             },
             else => {},
         }
@@ -482,11 +452,9 @@ pub const VtScreen = struct {
 
     /// Applies a CSI sequence.
     ///
-    /// Parameters:
     /// - `self`: the screen to act on.
     /// - `csi`: the decoded sequence.
-    ///
-    /// Return: nothing; unrecognised sequences are ignored.
+    /// - Returns: nothing; unrecognised sequences are ignored.
     fn applyCsi(self: *Self, csi: mod.VtCsi) void {
         // Private sequences set modes — cursor visibility, bracketed paste, the
         // alternate screen — and none of them paints. A sequence with an
@@ -497,10 +465,19 @@ pub const VtScreen = struct {
 
         switch (csi.final) {
             // CUU / CUD / CUF / CUB: relative cursor movement.
-            'A' => self.cursor_row -|= @intCast(csi.param(0, 1)),
-            'B' => self.cursor_row = @min(self.cursor_row +| csi.param(0, 1), self.rows - 1),
+            'A' => {
+                self.leaveWrap();
+                self.cursor_row -|= @intCast(csi.param(0, 1));
+            },
+            'B' => {
+                self.leaveWrap();
+                self.cursor_row = @min(self.cursor_row +| csi.param(0, 1), self.rows - 1);
+            },
             'C' => self.cursor_column = @min(self.cursor_column +| csi.param(0, 1), self.columns - 1),
-            'D' => self.cursor_column -|= @intCast(csi.param(0, 1)),
+            'D' => {
+                self.leaveWrap();
+                self.cursor_column -|= @intCast(csi.param(0, 1));
+            },
             // CNL / CPL: rows down or up, and back to column zero.
             'E' => {
                 self.cursor_row = @min(self.cursor_row +| csi.param(0, 1), self.rows - 1);
@@ -512,7 +489,10 @@ pub const VtScreen = struct {
             },
             // CHA / VPA: absolute column, absolute row. One-based on the wire.
             'G' => self.cursor_column = @min(csi.param(0, 1) - 1, self.columns - 1),
-            'd' => self.cursor_row = @min(csi.param(0, 1) - 1, self.rows - 1),
+            'd' => {
+                self.leaveWrap();
+                self.cursor_row = @min(csi.param(0, 1) - 1, self.rows - 1);
+            },
             // CUP / HVP: absolute position. This is how a full-screen interface
             // lays itself out, and ignoring it is what welds its words together.
             'H', 'f' => {
@@ -520,11 +500,18 @@ pub const VtScreen = struct {
                 self.cursor_column = @min(csi.param(1, 1) - 1, self.columns - 1);
             },
             // ED / EL: erase in display, erase in line.
-            'J' => self.eraseDisplay(EraseExtent.fromParam(csi.rawParam(0, 0))),
+            // ED 3 erases the scrollback alone, and there is none here.
+            'J' => if (csi.rawParam(0, 0) != 3) self.eraseDisplay(EraseExtent.fromParam(csi.rawParam(0, 0))),
             'K' => self.eraseLine(EraseExtent.fromParam(csi.rawParam(0, 0))),
-            // IL / DL: insert and delete whole rows.
-            'L' => self.insertLines(csi.param(0, 1)),
-            'M' => self.deleteLines(csi.param(0, 1)),
+            // IL / DL: insert and delete whole rows, and home the column.
+            'L' => {
+                self.insertLines(csi.param(0, 1));
+                self.cursor_column = 0;
+            },
+            'M' => {
+                self.deleteLines(csi.param(0, 1));
+                self.cursor_column = 0;
+            },
             // DCH / ICH: delete and insert characters within the row.
             'P' => self.deleteCharacters(csi.param(0, 1)),
             '@' => self.insertCharacters(csi.param(0, 1)),
@@ -541,11 +528,9 @@ pub const VtScreen = struct {
 
     /// Erases part of the screen relative to the cursor.
     ///
-    /// Parameters:
     /// - `self`: the screen to erase on.
     /// - `extent`: which part to erase.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn eraseDisplay(self: *const Self, extent: EraseExtent) void {
         const cursor = @as(usize, self.cursor_row) * self.columns + @min(self.cursor_column, self.columns - 1);
         switch (extent) {
@@ -557,11 +542,9 @@ pub const VtScreen = struct {
 
     /// Erases part of the cursor's row.
     ///
-    /// Parameters:
     /// - `self`: the screen to erase on.
     /// - `extent`: which part to erase.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn eraseLine(self: *const Self, extent: EraseExtent) void {
         const line = self.cells[@as(usize, self.cursor_row) * self.columns ..][0..self.columns];
         const column = @min(self.cursor_column, self.columns - 1);
@@ -574,11 +557,9 @@ pub const VtScreen = struct {
 
     /// Blanks characters from the cursor without shifting the row.
     ///
-    /// Parameters:
     /// - `self`: the screen to erase on.
     /// - `count`: characters to blank.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn eraseCharacters(self: *const Self, count: u16) void {
         const line = self.cells[@as(usize, self.cursor_row) * self.columns ..][0..self.columns];
         const column = @min(self.cursor_column, self.columns - 1);
@@ -588,11 +569,9 @@ pub const VtScreen = struct {
 
     /// Deletes characters at the cursor, pulling the rest of the row left.
     ///
-    /// Parameters:
     /// - `self`: the screen to edit.
     /// - `count`: characters to delete.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn deleteCharacters(self: *const Self, count: u16) void {
         const line = self.cells[@as(usize, self.cursor_row) * self.columns ..][0..self.columns];
         const column = @min(self.cursor_column, self.columns - 1);
@@ -604,11 +583,9 @@ pub const VtScreen = struct {
 
     /// Inserts blanks at the cursor, pushing the rest of the row right.
     ///
-    /// Parameters:
     /// - `self`: the screen to edit.
     /// - `count`: blanks to insert.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn insertCharacters(self: *const Self, count: u16) void {
         const line = self.cells[@as(usize, self.cursor_row) * self.columns ..][0..self.columns];
         const column = @min(self.cursor_column, self.columns - 1);
@@ -620,11 +597,9 @@ pub const VtScreen = struct {
 
     /// Inserts blank rows at the cursor, pushing the rows below down.
     ///
-    /// Parameters:
     /// - `self`: the screen to edit.
     /// - `count`: rows to insert.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn insertLines(self: *const Self, count: u16) void {
         const below = self.rows - self.cursor_row;
         const added = @min(count, below);
@@ -637,11 +612,9 @@ pub const VtScreen = struct {
 
     /// Deletes rows at the cursor, pulling the rows below up.
     ///
-    /// Parameters:
     /// - `self`: the screen to edit.
     /// - `count`: rows to delete.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn deleteLines(self: *const Self, count: u16) void {
         const below = self.rows - self.cursor_row;
         const removed = @min(count, below);
@@ -658,13 +631,11 @@ pub const VtScreen = struct {
 
 /// Renders a fresh screen after writing `bytes` to it.
 ///
-/// Parameters:
 /// - `allocator`: backs the screen and owns the returned text.
 /// - `columns`: screen width.
 /// - `rows`: screen height.
 /// - `bytes`: terminal output to paint.
-///
-/// Return: the rendered text, caller-owned; propagates allocation failure.
+/// - Returns: the rendered text, caller-owned; propagates allocation failure.
 fn renderAfterOwned(allocator: std.mem.Allocator, columns: u16, rows: u16, bytes: []const u8) ![]u8 {
     var screen = try mod.VtScreen.init(allocator, columns, rows);
     defer screen.deinit();
@@ -851,4 +822,46 @@ test "an oversized screen is refused rather than allocated" {
 
     try std.testing.expectEqual(mod.VtScreen.max_dimension, screen.columns);
     try std.testing.expectEqual(mod.VtScreen.max_dimension, screen.rows);
+}
+
+test "screen moves from the final column after a line that fills it" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct {
+        const Self = @This();
+
+        bytes: []const u8,
+        rendered: []const u8,
+    }{
+        // Backspace and cursor-left start from the last character, as a
+        // shell's line editor expects of a line exactly the screen's width.
+        .{ .bytes = "abcde\x08X", .rendered = "abcXe" },
+        .{ .bytes = "abcde\x1b[DX", .rendered = "abcXe" },
+        // A row move keeps the column at the final one.
+        .{ .bytes = "\r\nabcde\x1b[AX", .rendered = "    X\nabcde" },
+        .{ .bytes = "abcde\nX", .rendered = "abcde\n    X" },
+        // And the deferred wrap still happens when text comes next.
+        .{ .bytes = "abcdeX", .rendered = "abcde\nX" },
+    };
+    for (cases) |case| {
+        const rendered = try renderAfterOwned(allocator, 5, 3, case.bytes);
+        defer allocator.free(rendered);
+        try std.testing.expectEqualStrings(case.rendered, rendered);
+    }
+}
+
+test "screen keeps the visible rows when the scrollback is cleared" {
+    const allocator = std.testing.allocator;
+    const rendered = try renderAfterOwned(allocator, 10, 3, "keep\x1b[3J");
+    defer allocator.free(rendered);
+    try std.testing.expectEqualStrings("keep", rendered);
+}
+
+test "screen homes the column when it inserts or deletes rows" {
+    const allocator = std.testing.allocator;
+    const inserted = try renderAfterOwned(allocator, 10, 3, "ab\x1b[1;3H\x1b[1Lxy");
+    defer allocator.free(inserted);
+    try std.testing.expectEqualStrings("xy\nab", inserted);
+    const deleted = try renderAfterOwned(allocator, 10, 3, "ab\r\ncd\x1b[1;3H\x1b[1Mxy");
+    defer allocator.free(deleted);
+    try std.testing.expectEqualStrings("xy", deleted);
 }

@@ -15,11 +15,11 @@ pub const std_options: std.Options = .{
 /// Keeps the executable thin: everything the CLI does lives in `cli.Client`
 /// so it stays reachable from the unit test suite.
 ///
-/// Parameters:
 /// - `init`: process capabilities supplied by the runtime (allocator, IO, args).
-///
-/// Return: the exit status: the program's own, 1 when it was detached,
-/// killed or failed, 2 for arguments it does not understand.
+/// - Returns: the exit status: the program's own (1 when it was detached,
+///   killed, or ended with a code past 255); for `serial`, 0 when the
+///   operator left and 1 when the device failed or went away; 1 for any
+///   other failure, 2 for arguments it does not understand.
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args_z = try init.minimal.args.toSlice(arena);

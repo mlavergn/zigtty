@@ -37,11 +37,9 @@ pub const LocalTerminal = struct {
 
     /// Inspects stdin. Nothing about the terminal changes until `enterRaw`.
     ///
-    /// Parameters:
     /// - `io`: IO interface for the terminal.
-    ///
-    /// Return: the terminal; the error union is reserved for the lifecycle
-    /// convention: without a terminal it still reads stdin.
+    /// - Returns: the terminal; the error union is reserved for the lifecycle
+    ///   convention: without a terminal it still reads stdin.
     pub fn init(io: std.Io) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -52,30 +50,24 @@ pub const LocalTerminal = struct {
 
     /// Puts the terminal back if raw mode is still on.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         self.leaveRaw();
     }
 
     /// Whether stdin is a terminal.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: true for a terminal, false for a pipe or a file.
+    /// - Returns: true for a terminal, false for a pipe or a file.
     pub fn isInteractive(self: *const Self) bool {
         return self.interactive;
     }
 
     /// Whether raw mode is on.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: true between a successful `enterRaw` and `leaveRaw`.
+    /// - Returns: true between a successful `enterRaw` and `leaveRaw`.
     pub fn isRaw(self: *const Self) bool {
         return self.raw != null;
     }
@@ -83,12 +75,10 @@ pub const LocalTerminal = struct {
     /// Puts the terminal in raw mode, or switches it to another. A no-op
     /// without a terminal or when it is already in `mode`.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
     /// - `mode`: how raw: `.full` to drive a remote terminal, `.keys` for a
     ///   line editor, `.secret` for a password.
-    ///
-    /// Return: nothing; a terminal that cannot go raw stays as it was.
+    /// - Returns: nothing; a terminal that cannot go raw stays as it was.
     pub fn enterRaw(self: *Self, mode: mod.RawMode) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -105,10 +95,8 @@ pub const LocalTerminal = struct {
 
     /// Puts the terminal back as it was. Safe to call when not raw.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn leaveRaw(self: *Self) void {
         if (self.raw) |*terminal| terminal.deinit();
         self.raw = null;
@@ -116,11 +104,9 @@ pub const LocalTerminal = struct {
 
     /// The terminal's size.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: columns and rows; `TerminalSize.default` when they cannot be
-    /// read.
+    /// - Returns: columns and rows; `TerminalSize.default` when they cannot be
+    ///   read.
     pub fn size(self: *const Self) mod.TerminalSize {
         _ = self;
         return mod.RawTerminal.querySize() orelse .default;
@@ -129,13 +115,11 @@ pub const LocalTerminal = struct {
     /// Reads stdin, waiting at most `timeout_ms`. Bytes `readKey` read
     /// ahead and has not decoded come first, without waiting.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
     /// - `buffer`: where the bytes go.
     /// - `timeout_ms`: how long to wait for input; 0 does not wait.
-    ///
-    /// Return: the bytes read (0 at the end of input), or null when nothing
-    /// arrived in time; propagates read failures.
+    /// - Returns: the bytes read (0 at the end of input), or null when nothing
+    ///   arrived in time; propagates read failures.
     pub fn read(self: *Self, buffer: []u8, timeout_ms: u32) !?usize {
         if (self.typed_start < self.typed_end) {
             const count = @min(buffer.len, self.typed_end - self.typed_start);
@@ -151,10 +135,8 @@ pub const LocalTerminal = struct {
     /// what follows the key for the next call (or `read`). Stdin read ahead
     /// is this process's: a program it starts does not see those bytes.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: the key, or null at the end of input; propagates read failures.
+    /// - Returns: the key, or null at the end of input; propagates read failures.
     pub fn readKey(self: *Self) !?mod.KeyEvent {
         while (true) {
             while (self.typed_start < self.typed_end) {

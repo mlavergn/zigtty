@@ -71,12 +71,10 @@ pub const CliArgs = struct {
 
     /// Reads the command line.
     ///
-    /// Parameters:
     /// - `args`: the full argument vector, program name included; borrowed
     ///   by the result.
-    ///
-    /// Return: the arguments; `error.BadArguments` for anything it does not
-    /// understand.
+    /// - Returns: the arguments; `error.BadArguments` for anything it does not
+    ///   understand.
     pub fn init(args: []const []const u8) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -110,23 +108,25 @@ pub const CliArgs = struct {
 
     /// Releases nothing; the arguments are borrowed.
     ///
-    /// Parameters:
     /// - `self`: the arguments.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         _ = self;
     }
 
-    /// `serial [device] [baud]`: a number is the rate, anything else the
-    /// device.
+    /// `serial [device] [baud]`: a number (digits only) is the rate,
+    /// anything else the device.
+    ///
+    /// - `args`: the arguments after `serial`.
+    /// - Returns: the device and rate, each null when not given;
+    ///   `error.BadArguments` for a second rate, a second device or an option.
     fn parseSerial(args: []const []const u8) !SerialArgs {
         var parsed: SerialArgs = .{};
         for (args) |arg| {
-            if (std.fmt.parseInt(u32, arg, 10)) |rate| {
+            if (Self.parseNumber(arg)) |rate| {
                 if (parsed.baud != null) return error.BadArguments;
                 parsed.baud = rate;
-            } else |_| {
+            } else {
                 if (parsed.device != null or std.mem.startsWith(u8, arg, "-")) return error.BadArguments;
                 parsed.device = arg;
             }
@@ -135,20 +135,45 @@ pub const CliArgs = struct {
     }
 
     /// `screen [--wait <ms>] [--] <command> [args...]`.
+    ///
+    /// - `args`: the arguments after `screen`.
+    /// - Returns: the wait and the command; `error.BadArguments` for a
+    ///   `--wait` without a number, or no command.
     fn parseScreen(args: []const []const u8) !ScreenArgs {
         var rest = args;
         var wait_ms: ?u32 = null;
-        if (rest.len > 0 and std.mem.eql(u8, rest[0], "--wait")) {
-            if (rest.len < 2) return error.BadArguments;
-            wait_ms = std.fmt.parseInt(u32, rest[1], 10) catch return error.BadArguments;
+        // Options until `--` or the command: anything else that starts with
+        // `-` (`-v` here, `--wait=500`, a second `--wait`) is refused, never
+        // run as the program.
+        while (rest.len > 0 and std.mem.startsWith(u8, rest[0], "-")) {
+            if (std.mem.eql(u8, rest[0], "--")) {
+                rest = rest[1..];
+                break;
+            }
+            if (!std.mem.eql(u8, rest[0], "--wait") or wait_ms != null or rest.len < 2) return error.BadArguments;
+            wait_ms = Self.parseNumber(rest[1]) orelse return error.BadArguments;
             rest = rest[2..];
         }
-        if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
         if (rest.len == 0) return error.BadArguments;
         return .{ .wait_ms = wait_ms, .argv = rest };
     }
 
+    /// Reads a count written in digits alone: no sign, no `_`, which
+    /// `std.fmt.parseInt` would take.
+    ///
+    /// - `text`: the argument.
+    /// - Returns: its value, or null for anything else or one past `u32`.
+    fn parseNumber(text: []const u8) ?u32 {
+        if (text.len == 0) return null;
+        for (text) |char| if (!std.ascii.isDigit(char)) return null;
+        return std.fmt.parseInt(u32, text, 10) catch null;
+    }
+
     /// Whether `arg` is one of `names`.
+    ///
+    /// - `arg`: the argument.
+    /// - `names`: the spellings to match.
+    /// - Returns: true when `arg` is one of them.
     fn isOneOf(arg: []const u8, names: []const []const u8) bool {
         for (names) |name| {
             if (std.mem.eql(u8, arg, name)) return true;
@@ -189,6 +214,8 @@ test "serial takes a device and a rate in either order" {
     try std.testing.expect(neither.device == null and neither.baud == null);
     try std.testing.expectError(error.BadArguments, CliArgs.init(&.{ "zigtty", "serial", "--nope" }));
     try std.testing.expectError(error.BadArguments, CliArgs.init(&.{ "zigtty", "serial", "9600", "115200" }));
+    // A sign or a `_` makes it no rate: the device, and then a second one.
+    try std.testing.expectEqualStrings("+9600", (try CliArgs.init(&.{ "zigtty", "serial", "+9600" })).command.serial.device.?);
 }
 
 test "screen takes a wait and a command" {
@@ -199,4 +226,10 @@ test "screen takes a wait and a command" {
     try std.testing.expectEqualStrings("htop", (try CliArgs.init(&.{ "zigtty", "screen", "htop" })).command.screen.argv[0]);
     try std.testing.expectError(error.BadArguments, CliArgs.init(&.{ "zigtty", "screen" }));
     try std.testing.expectError(error.BadArguments, CliArgs.init(&.{ "zigtty", "screen", "--wait", "soon", "top" }));
+    // An option it does not know is refused, never run as the program.
+    try std.testing.expectError(error.BadArguments, CliArgs.init(&.{ "zigtty", "screen", "-v", "--", "top" }));
+    try std.testing.expectError(error.BadArguments, CliArgs.init(&.{ "zigtty", "screen", "--wait=500", "top" }));
+    try std.testing.expectError(error.BadArguments, CliArgs.init(&.{ "zigtty", "screen", "--wait", "1", "--wait", "2", "top" }));
+    // After `--`, a command may start with `-`.
+    try std.testing.expectEqualStrings("-x", (try CliArgs.init(&.{ "zigtty", "screen", "--", "-x" })).command.screen.argv[0]);
 }

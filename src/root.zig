@@ -7,6 +7,7 @@
 const std = @import("std");
 const log = std.log.scoped(.zigtty_root);
 
+/// The library, whose barrel the docs are generated from.
 pub const mod = @import("module.zig");
 
 // -----------------------------------------------------------------------------

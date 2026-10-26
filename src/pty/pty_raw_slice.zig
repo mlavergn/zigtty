@@ -20,13 +20,11 @@ pub const PtyRawSlice = struct {
 
     /// Bundles a run of bytes with the offset that follows it.
     ///
-    /// Parameters:
     /// - `allocator`: the one `bytes` came from; stored, for `deinit`.
     /// - `bytes`: the run; ownership passes to the slice (an empty one need
     ///   not come from `allocator`).
     /// - `offset`: total bytes produced once the run was read.
-    ///
-    /// Return: the slice; the caller `deinit`s it.
+    /// - Returns: the slice; the caller `deinit`s it.
     pub fn init(allocator: std.mem.Allocator, bytes: []u8, offset: usize) !Self {
         const self = Self{ .allocator = allocator, .bytes = bytes, .offset = offset };
         return self;
@@ -34,10 +32,8 @@ pub const PtyRawSlice = struct {
 
     /// Frees the bytes.
     ///
-    /// Parameters:
     /// - `self`: the slice; invalid afterwards.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         self.allocator.free(self.bytes);
     }

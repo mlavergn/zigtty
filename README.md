@@ -13,7 +13,7 @@ zigtty collects the terminal code that several Zig projects had each written for
 - **Drives a terminal that lives elsewhere** (`TtyClient`): a local pseudo-terminal, or a shell on another machine reached over any transport. Keys and size changes go out through a `TtyRemote`, and output comes back through a `TtySink`. `Return ~ .` detaches, as in `ssh` (`TtyEscape`).
 - **Talks to serial devices** (`SerialPort`): a USB-serial adapter, a board's bridge, or the tty a paired Bluetooth device gets. Raw at any rate (termios by name, `IOSSIOSPEED` past 230400 on macOS, or no rate for a Bluetooth link), opened without waiting for carrier, flushed on open. Three reads: `readAvailable` never waits, `read` waits up to a timeout and reports the end, `readFor` listens out a window. `writeTyped` sends a typed Return as the device's line ending (`SerialOptions.line_ending`: CR, CR LF or LF), which its adopter names. A write gives up on a device that takes nothing for `SerialOptions.write_timeout_ms`. `findUsb` guesses the adapter. macOS and Linux.
 
-It started as the remote-terminal code of [inferiseupdater](https://github.com/inferise/inferiseupdater)'s developer link, where it carries a shell from a target machine to a developer's machine. Run on Windows 11 x64 (ConPTY) and Linux arm64. `LocalTerminal`, the raw modes, the signal handling and the key decoder came from [zigadb](https://github.com/mlavergn/zigadb)'s interactive shell and [zigrepl](https://github.com/inferise/zigrepl)'s line editor. `PtySession`, `PtyLogin` and the VT layer came from [zigacp2](https://github.com/inferise/zigacp2)'s `vt/`, rebuilt on `Pty`; through zigacp2 they serve zigclaude, zigcodex, zigcopilot, ziggrok and ziggemini. `SerialPort` merges the serial ports of zigawr6843 (a radar board's 921600 data port), zigbt (Bluetooth serial links) and zigum980 (a GNSS receiver's baud sweep). All of these now use zigtty.
+It started as the remote-terminal code of [zigupdater](https://github.com/mlavergn/zigupdater)'s developer link, where it carries a shell from a target machine to a developer's machine. Run on Windows 11 x64 (ConPTY) and Linux arm64. `LocalTerminal`, the raw modes, the signal handling and the key decoder came from [zigadb](https://github.com/mlavergn/zigadb)'s interactive shell and [zigrepl](https://github.com/mlavergn/zigrepl)'s line editor. `SerialPort` merges the serial ports of zigawr6843 (a radar board's 921600 data port), zigbt (Bluetooth serial links) and zigum980 (a GNSS receiver's baud sweep). All of these now use zigtty.
 
 ## Requirements
 
@@ -123,6 +123,7 @@ src/
   tty/                  this process's own terminal, and driving one elsewhere
     raw_terminal.zig    RawTerminal, RawMode: this terminal in raw mode, signal-safe
     terminal_size.zig   TerminalSize
+    terminal_attributes.zig  TerminalAttributes: a terminal's termios (Linux: the kernel's own ioctls)
     local_terminal.zig  LocalTerminal: stdin, terminal or pipe, raw on demand, keys
     key_decoder.zig     KeyDecoder, Key, KeyEvent: bytes to keys for a line editor
     tty_client.zig      TtyClient, TtyRemote: drive a terminal elsewhere from this one
@@ -142,18 +143,14 @@ Data flow: typed keys go from `RawTerminal` through `TtyEscape` to `TtyRemote.in
 
 ## Terminal code across the projects
 
-zigtty is meant to replace these copies. A survey of the `zig*` projects in `inferise/` and `mlavergn/` found the following.
+zigtty is meant to replace these copies. A survey of the `zig*` projects in `mlavergn/` found the following.
 
 **Pseudo-terminals: running a program on a PTY**
 
 | Project | Files | What it does |
 |---|---|---|
-| inferiseupdater | `src/tty/pty*.zig` | The origin of `Pty`, `PosixPty` and `WindowsPty`. The only implementation with Windows ConPTY. |
-| zigacp | `src/pty_session.zig`, `src/client_pty_terminal.zig` | `openpty`, session leader with a controlling terminal, window size. Serves ACP's `terminal/*` methods. |
-| zigacp2 | `src/vt/` | **Folded in**: `PtySession`, `PtyLogin` and the VT decoder and screen model, now on `Pty` (its `PtyPair` and `PtySpawn` were what `PosixPty` already does). zigacp2 now uses zigtty. |
+| zigupdater | `src/tty/pty*.zig` | The origin of `Pty`, `PosixPty` and `WindowsPty`. The only implementation with Windows ConPTY. |
 | zigvaxis | `src/widgets/terminal/Pty.zig`, `Command.zig` | `posix_openpt`, `grantpt`, `unlockpt`, `ptsname` and macOS's own `ioctl`, for the embedded-terminal widget. |
-
-`zigclaude`, `ziggemini` and `zigacp2` link libc in `build.zig` only for zigacp's `openpty`.
 
 **Raw mode: this terminal**
 
@@ -169,9 +166,9 @@ zigtty is meant to replace these copies. A survey of the `zig*` projects in `inf
 | zigbt | `src/serial.zig` (Bluetooth serial ports) |
 | zigum980 | `src/serial.zig` (custom baud rates through macOS's own `ioctl`; its sweep is now `Um980.bauds`) |
 
-**Only a "stdout is a terminal" check** (nothing to move): zigagent, zigprompt, zigunoq, zigtrain, zignanogpt, zigum980 `cli/probe.zig`, and zigacp and zigacp2 `src/tui/agent_main.zig`.
+**Only a "stdout is a terminal" check** (nothing to move): zigprompt, zigunoq, zignanogpt and zigum980 `cli/probe.zig`.
 
-Before this library, opening a PTY and making the child a session leader with that terminal as its controlling one was written four times. Raw mode was written three times; zigrepl's and zigadb's copies are now gone, leaving zigvaxis's. zigacp (v1) still carries the older copy of zigacp2's `vt/` layer.
+Before this library, opening a PTY and making the child a session leader with that terminal as its controlling one was written in zigupdater and zigvaxis; zigupdater now uses zigtty. Raw mode was written three times; zigrepl's and zigadb's copies are now gone, leaving zigvaxis's.
 
 ## License
 

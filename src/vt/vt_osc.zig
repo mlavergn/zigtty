@@ -18,11 +18,9 @@ pub const VtOsc = struct {
 
     /// Constructs a decoded command.
     ///
-    /// Parameters:
     /// - `command`: the leading numeric command, or null.
     /// - `payload`: the text after the command; borrowed.
-    ///
-    /// Return: the command.
+    /// - Returns: the command.
     pub fn init(command: ?u16, payload: []const u8) !Self {
         const self = Self{ .command = command, .payload = payload };
         return self;
@@ -30,10 +28,8 @@ pub const VtOsc = struct {
 
     /// Releases nothing; a command borrows its payload.
     ///
-    /// Parameters:
     /// - `self`: the command.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         _ = self;
     }

@@ -16,22 +16,18 @@ pub const TtyRemote = struct {
 
     /// Sends typed bytes.
     ///
-    /// Parameters:
     /// - `self`: the remote terminal.
     /// - `bytes`: the input.
-    ///
-    /// Return: nothing; propagates the remote terminal's failure.
+    /// - Returns: nothing; propagates the remote terminal's failure.
     pub fn input(self: Self, bytes: []const u8) !void {
         return self.inputFn(self.context, bytes);
     }
 
     /// Sends the terminal's new size.
     ///
-    /// Parameters:
     /// - `self`: the remote terminal.
     /// - `cols`, `rows`: the size.
-    ///
-    /// Return: nothing; propagates the remote terminal's failure.
+    /// - Returns: nothing; propagates the remote terminal's failure.
     pub fn resize(self: Self, cols: u16, rows: u16) !void {
         return self.resizeFn(self.context, cols, rows);
     }
@@ -70,11 +66,9 @@ pub const TtyClient = struct {
 
     /// Puts this terminal in raw mode, if there is one.
     ///
-    /// Parameters:
     /// - `io`: IO interface for the terminal.
-    ///
-    /// Return: the client; the error union is reserved for the lifecycle
-    /// convention: without a terminal the client still works, unraw.
+    /// - Returns: the client; the error union is reserved for the lifecycle
+    ///   convention: without a terminal the client still works, unraw.
     pub fn init(io: std.Io) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -88,20 +82,16 @@ pub const TtyClient = struct {
 
     /// Puts the terminal back as it was.
     ///
-    /// Parameters:
     /// - `self`: the client.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         if (self.raw) |*terminal| terminal.deinit();
     }
 
     /// This terminal's size, to open the remote terminal at.
     ///
-    /// Parameters:
     /// - `self`: the client.
-    ///
-    /// Return: the size; `TerminalSize.default` without a terminal.
+    /// - Returns: the size; `TerminalSize.default` without a terminal.
     pub fn size(self: *const Self) mod.TerminalSize {
         const terminal = if (self.raw) |*terminal| terminal else return .default;
         return terminal.size() orelse .default;
@@ -109,10 +99,8 @@ pub const TtyClient = struct {
 
     /// Where the remote terminal's output goes: this terminal, or stdout.
     ///
-    /// Parameters:
     /// - `self`: the client, at the address it keeps while the sink is used.
-    ///
-    /// Return: the sink.
+    /// - Returns: the sink.
     pub fn sink(self: *Self) mod.TtySink {
         return .{ .context = self, .writeFn = Self.write, .exitFn = Self.exit };
     }
@@ -120,12 +108,10 @@ pub const TtyClient = struct {
     /// Forwards keys and size changes to `remote` until it exits or the
     /// operator detaches.
     ///
-    /// Parameters:
     /// - `self`: the client.
     /// - `remote`: the remote terminal, opened with `sink`.
-    ///
-    /// Return: the remote program's exit status, or null when it was
-    /// detached, killed or cut off; propagates read failures.
+    /// - Returns: the remote program's exit status, or null when it was
+    ///   detached, killed or cut off; propagates read failures.
     pub fn attach(self: *Self, remote: TtyRemote) !?i32 {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -163,10 +149,8 @@ pub const TtyClient = struct {
     /// own: a shell hung up often writes a last line without its line feed.
     /// Call it once nothing more is written to the sink.
     ///
-    /// Parameters:
     /// - `self`: the client.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn endLine(self: *Self) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -176,10 +160,17 @@ pub const TtyClient = struct {
 
     /// The remote program's exit status, or null when it has not exited
     /// (detached, cut off): `code` only once `finished` says it is written.
+    ///
+    /// - `self`: the client.
+    /// - Returns: the exit status, or null.
     fn exitCode(self: *const Self) ?i32 {
         return if (self.finished.load(.acquire)) self.code else null;
     }
 
+    /// Writes the remote program's output to this terminal (`TtySink.writeFn`).
+    ///
+    /// - `context`: the client.
+    /// - `bytes`: the output.
     fn write(context: *anyopaque, bytes: []const u8) void {
         const self: *Self = @ptrCast(@alignCast(context));
         self.track(bytes);
@@ -190,10 +181,17 @@ pub const TtyClient = struct {
     }
 
     /// Notes whether `bytes`, about to be written, leave their line open.
+    ///
+    /// - `self`: the client.
+    /// - `bytes`: the output about to be written.
     fn track(self: *Self, bytes: []const u8) void {
         if (bytes.len > 0) self.line_open.store(bytes[bytes.len - 1] != '\n', .release);
     }
 
+    /// Notes the remote program's exit status and ends `attach` (`TtySink.exitFn`).
+    ///
+    /// - `context`: the client.
+    /// - `code`: the exit status, or null when there is none.
     fn exit(context: *anyopaque, code: ?i32) void {
         const self: *Self = @ptrCast(@alignCast(context));
         self.code = code;

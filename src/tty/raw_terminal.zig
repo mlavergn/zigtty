@@ -93,6 +93,9 @@ const SavedConsole = struct {
     output_mode: u32,
     input_page: u32,
     output_page: u32,
+    /// Stdout is a console too, whose mode raw mode changes and puts back;
+    /// false when it is redirected, which leaves the input raw all the same.
+    output_console: bool,
 };
 
 /// What `RawTerminal` saves to put back: the console's settings on Windows,
@@ -156,11 +159,9 @@ pub const RawTerminal = struct {
 
     /// Puts the terminal in raw mode.
     ///
-    /// Parameters:
     /// - `io`: IO interface stdout is written under.
     /// - `mode`: how raw.
-    ///
-    /// Return: the raw terminal; `error.NotATerminal` when stdin is not one.
+    /// - Returns: the raw terminal; `error.NotATerminal` when stdin is not one.
     pub fn init(io: std.Io, mode: RawMode) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -174,9 +175,13 @@ pub const RawTerminal = struct {
                 .output_mode = 0,
                 .input_page = Console.GetConsoleCP(),
                 .output_page = Console.GetConsoleOutputCP(),
+                .output_console = false,
             };
             if (!Console.GetConsoleMode(input, &saved.input_mode).toBool()) return error.NotATerminal;
-            if (!Console.GetConsoleMode(output, &saved.output_mode).toBool()) return error.NotATerminal;
+            // Stdout may be redirected (`> out.txt`) while stdin is the
+            // console: the input still goes raw, or a `.secret` read would
+            // echo the password.
+            saved.output_console = Console.GetConsoleMode(output, &saved.output_mode).toBool();
 
             const vt_input = Console.enable_virtual_terminal_input;
             const vt_output = Console.enable_virtual_terminal_processing;
@@ -189,8 +194,13 @@ pub const RawTerminal = struct {
                 .keys => saved.output_mode | vt_output,
                 .secret => saved.output_mode,
             };
-            _ = Console.SetConsoleMode(input, input_mode);
-            _ = Console.SetConsoleMode(output, output_mode);
+            if (!Console.SetConsoleMode(input, input_mode).toBool()) {
+                log.warn("the console refused raw input", .{});
+                return error.NotATerminal;
+            }
+            if (saved.output_console and !Console.SetConsoleMode(output, output_mode).toBool()) {
+                log.warn("the console refused VT output", .{});
+            }
             _ = Console.SetConsoleCP(Console.utf8);
             _ = Console.SetConsoleOutputCP(Console.utf8);
             const self = Self{ .io = io, .mode = mode, .saved = saved };
@@ -200,13 +210,13 @@ pub const RawTerminal = struct {
         // Asked first: `tcgetattr` on a pipe or `/dev/null` is an errno std
         // reports with a stack trace.
         if (!(std.Io.File.stdin().isTty(io) catch false)) return error.NotATerminal;
-        const saved = std.posix.tcgetattr(std.posix.STDIN_FILENO) catch return error.NotATerminal;
+        const saved = mod.TerminalAttributes.get(std.posix.STDIN_FILENO) catch return error.NotATerminal;
         var self = Self{ .io = io, .mode = mode, .saved = saved };
         // The handlers first, so a signal that arrives as the terminal goes
         // raw still puts it back.
         self.handleSignals();
         if (self.handles_signals) raw_on.store(true, .seq_cst);
-        std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, rawTermios(saved, mode)) catch {
+        mod.TerminalAttributes.set(std.posix.STDIN_FILENO, .FLUSH, rawTermios(saved, mode)) catch {
             self.releaseSignals();
             return error.NotATerminal;
         };
@@ -215,14 +225,12 @@ pub const RawTerminal = struct {
 
     /// Puts the terminal back as it was.
     ///
-    /// Parameters:
     /// - `self`: the raw terminal.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         if (builtin.os.tag == .windows) {
             _ = Console.SetConsoleMode(self.saved.input, self.saved.input_mode);
-            _ = Console.SetConsoleMode(self.saved.output, self.saved.output_mode);
+            if (self.saved.output_console) _ = Console.SetConsoleMode(self.saved.output, self.saved.output_mode);
             _ = Console.SetConsoleCP(self.saved.input_page);
             _ = Console.SetConsoleOutputCP(self.saved.output_page);
             return;
@@ -230,7 +238,7 @@ pub const RawTerminal = struct {
         // Before the terminal is put back: a signal from here on restores it
         // too, and never makes it raw again.
         if (self.handles_signals) raw_on.store(false, .seq_cst);
-        std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.saved) catch |err| {
+        mod.TerminalAttributes.set(std.posix.STDIN_FILENO, .FLUSH, self.saved) catch |err| {
             log.warn("could not restore the terminal [{t}]", .{err});
         };
         self.releaseSignals();
@@ -238,10 +246,8 @@ pub const RawTerminal = struct {
 
     /// Reads the terminal's size.
     ///
-    /// Parameters:
     /// - `self`: the raw terminal.
-    ///
-    /// Return: columns and rows, or null when it cannot be read.
+    /// - Returns: columns and rows, or null when it cannot be read.
     pub fn size(self: *const Self) ?mod.TerminalSize {
         _ = self;
         return querySize();
@@ -249,13 +255,11 @@ pub const RawTerminal = struct {
 
     /// Reads what the operator typed, waiting at most `timeout_ms`.
     ///
-    /// Parameters:
     /// - `self`: the raw terminal.
     /// - `buffer`: where the bytes go.
     /// - `timeout_ms`: how long to wait for a key.
-    ///
-    /// Return: the bytes read (0 at the end of input), or null when nothing
-    /// arrived in time; propagates read failures.
+    /// - Returns: the bytes read (0 at the end of input), or null when nothing
+    ///   arrived in time; propagates read failures.
     pub fn read(self: *const Self, buffer: []u8, timeout_ms: u32) !?usize {
         _ = self;
         return readInput(buffer, timeout_ms);
@@ -263,11 +267,9 @@ pub const RawTerminal = struct {
 
     /// Writes the remote shell's output.
     ///
-    /// Parameters:
     /// - `self`: the raw terminal.
     /// - `bytes`: the output.
-    ///
-    /// Return: nothing; propagates write failure.
+    /// - Returns: nothing; propagates write failure.
     pub fn write(self: *const Self, bytes: []const u8) !void {
         try std.Io.File.stdout().writeStreamingAll(self.io, bytes);
     }
@@ -275,7 +277,7 @@ pub const RawTerminal = struct {
     /// Reads the size of this process's terminal, raw or not: stdout's, or
     /// stdin's when stdout is not a terminal.
     ///
-    /// Return: columns and rows, or null when neither is a terminal.
+    /// - Returns: columns and rows, or null when neither is a terminal.
     pub fn querySize() ?mod.TerminalSize {
         if (builtin.os.tag == .windows) {
             const output = Console.GetStdHandle(Console.std_output) orelse return null;
@@ -304,13 +306,11 @@ pub const RawTerminal = struct {
     /// mouse, a lone Shift) are discarded rather than read: a read would wait
     /// past them for a key, however long that takes.
     ///
-    /// Parameters:
     /// - `buffer`: where the bytes go.
     /// - `timeout_ms`: how long to wait for input; 0 does not wait.
-    ///
-    /// Return: the bytes read (0 at the end of input: a closed pipe, a file's
-    /// end, a terminal hung up), or null when nothing arrived in time;
-    /// `error.ReadFailed` for any other failure, and propagates `poll`'s.
+    /// - Returns: the bytes read (0 at the end of input: a closed pipe, a file's
+    ///   end, a terminal hung up), or null when nothing arrived in time;
+    ///   `error.ReadFailed` for any other failure, and propagates `poll`'s.
     pub fn readInput(buffer: []u8, timeout_ms: u32) !?usize {
         if (builtin.os.tag == .windows) {
             const input = Console.GetStdHandle(Console.std_input) orelse return 0;
@@ -334,7 +334,7 @@ pub const RawTerminal = struct {
             }
         }
         var fds = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, @intCast(timeout_ms)) == 0) return null;
+        if (try std.posix.poll(&fds, std.math.lossyCast(i32, timeout_ms)) == 0) return null;
         const rc = std.posix.system.read(std.posix.STDIN_FILENO, buffer.ptr, buffer.len);
         switch (std.posix.errno(rc)) {
             .SUCCESS => return @intCast(rc),
@@ -354,10 +354,8 @@ pub const RawTerminal = struct {
     /// data bits and no parity. `VMIN` and `VTIME` are left to the caller.
     /// `SerialPort` starts from these too.
     ///
-    /// Parameters:
     /// - `settings`: the line's own settings.
-    ///
-    /// Return: the raw settings.
+    /// - Returns: the raw settings.
     pub fn rawSettings(settings: std.posix.termios) std.posix.termios {
         // Windows has no termios; `RawTerminal` sets console modes there.
         if (builtin.os.tag == .windows) return settings else {
@@ -383,6 +381,10 @@ pub const RawTerminal = struct {
     }
 
     /// POSIX: the settings `mode` asks for, from the terminal's own.
+    ///
+    /// - `saved`: the terminal's settings before raw mode.
+    /// - `mode`: the raw mode.
+    /// - Returns: the raw settings.
     fn rawTermios(saved: std.posix.termios, mode: RawMode) std.posix.termios {
         var raw = saved;
         switch (mode) {
@@ -412,7 +414,9 @@ pub const RawTerminal = struct {
     /// Windows: waits up to `timeout_ms` for a typed character on a console,
     /// discarding the events before it that a read would wait past.
     ///
-    /// Return: true once a read has a character to return.
+    /// - `input`: the console's input handle.
+    /// - `timeout_ms`: the longest to wait.
+    /// - Returns: true once a read has a character to return.
     fn consoleReady(input: std.os.windows.HANDLE, timeout_ms: u32) bool {
         const deadline = Console.GetTickCount64() + timeout_ms;
         while (true) {
@@ -434,6 +438,9 @@ pub const RawTerminal = struct {
 
     /// Windows: whether a read of `input` would return at once. False only
     /// for a live pipe with nothing in it.
+    ///
+    /// - `input`: the input handle.
+    /// - Returns: true when a read would return at once.
     fn pipeReady(input: std.os.windows.HANDLE) bool {
         var available: u32 = 0;
         if (!Console.PeekNamedPipe(input, null, 0, null, &available, null).toBool()) return true;
@@ -477,9 +484,13 @@ pub const RawTerminal = struct {
     /// if it returns, raw mode comes back and this handler stays.
     ///
     /// Only async-signal-safe calls, with nowhere to report a failure.
+    ///
+    /// - `sig`: the signal.
+    /// - `info`: what the kernel says of it.
+    /// - `context`: the interrupted context, passed on to a handler.
     fn onSignal(sig: std.posix.SIG, info: *const std.posix.siginfo_t, context: ?*anyopaque) callconv(.c) void {
         if (restore_termios) |*original| {
-            _ = std.posix.system.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, original);
+            mod.TerminalAttributes.setFromSignal(std.posix.STDIN_FILENO, .FLUSH, original);
         }
         for (signals, &previous_actions) |candidate, *previous| {
             if (candidate != sig) continue;
@@ -504,7 +515,7 @@ pub const RawTerminal = struct {
     /// raw mode is still on.
     fn reraw() void {
         if (!raw_on.load(.seq_cst)) return;
-        _ = std.posix.system.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, &raw_termios);
+        mod.TerminalAttributes.setFromSignal(std.posix.STDIN_FILENO, .FLUSH, &raw_termios);
     }
 };
 

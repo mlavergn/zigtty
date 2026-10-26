@@ -20,10 +20,8 @@ pub const KeyInspector = struct {
 
     /// Takes this terminal; it goes raw in `run`.
     ///
-    /// Parameters:
     /// - `io`: IO interface for the terminal.
-    ///
-    /// Return: the inspector; `error.NotATerminal` when stdin is not one.
+    /// - Returns: the inspector; `error.NotATerminal` when stdin is not one.
     pub fn init(io: std.Io) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -35,21 +33,17 @@ pub const KeyInspector = struct {
 
     /// Puts the terminal back.
     ///
-    /// Parameters:
     /// - `self`: the inspector.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         self.terminal.deinit();
     }
 
     /// Shows keys until Ctrl-D or the end of input.
     ///
-    /// Parameters:
     /// - `self`: the inspector.
     /// - `writer`: where each read is described; flushed after each.
-    ///
-    /// Return: nothing; propagates read and write failures.
+    /// - Returns: nothing; propagates read and write failures.
     pub fn run(self: *Self, writer: *std.Io.Writer) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -94,13 +88,25 @@ pub const KeyInspector = struct {
         }
     }
 
-    /// Writes a key's name, and the character for `.char`.
+    /// Writes a key's name, and the character for `.char`: a byte of a
+    /// UTF-8 character as its value, since it is no character by itself.
+    ///
+    /// - `writer`: where the name goes.
+    /// - `event`: the decoded key.
+    /// - Returns: nothing; propagates the writer's failure.
     fn writeKey(writer: *std.Io.Writer, event: mod.KeyEvent) !void {
-        if (event.key == .char) return writer.print("'{c}'", .{event.byte});
+        if (event.key == .char) {
+            if (event.byte >= 0x80) return writer.print("'\\x{x:0>2}'", .{event.byte});
+            return writer.print("'{c}'", .{event.byte});
+        }
         try writer.print("{t}", .{event.key});
     }
 
     /// Writes a byte as Zig would spell it in a string.
+    ///
+    /// - `writer`: where the byte goes.
+    /// - `byte`: the byte.
+    /// - Returns: nothing; propagates the writer's failure.
     fn writeEscaped(writer: *std.Io.Writer, byte: u8) !void {
         switch (byte) {
             0x1b => try writer.writeAll("\\x1b"),
@@ -138,5 +144,7 @@ test "key inspector spells bytes as a string would" {
     for ("\x1b[A\r\"\\a\x7f") |byte| try KeyInspector.writeEscaped(&output.writer, byte);
     try KeyInspector.writeKey(&output.writer, .{ .key = .wordLeft, .byte = 0 });
     try KeyInspector.writeKey(&output.writer, .{ .key = .char, .byte = 'q' });
-    try std.testing.expectEqualStrings("\\x1b[A\\r\\\"\\\\a\\x7fwordLeft'q'", output.written());
+    try KeyInspector.writeKey(&output.writer, .{ .key = .char, .byte = 0xc3 });
+    try KeyInspector.writeKey(&output.writer, .{ .key = .tab, .byte = '\t' });
+    try std.testing.expectEqualStrings("\\x1b[A\\r\\\"\\\\a\\x7fwordLeft'q''\\xc3'tab", output.written());
 }

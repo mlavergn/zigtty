@@ -18,10 +18,15 @@ pub const tty = @import("../tty/module.zig");
 
 /// macOS and Linux only; `void` on Windows, so it is never compiled there.
 pub const PosixPty = if (builtin.os.tag == .windows) void else @import("pty_posix.zig").PosixPty;
+/// A program on a pseudo-terminal: `PosixPty` or `WindowsPty`, picked at compile time.
 pub const Pty = @import("pty.zig").Pty;
+/// One CLI sign-in on a pseudo-terminal.
 pub const PtyLogin = @import("pty_login.zig").PtyLogin;
+/// How a `PtyLogin` run ended, or that it has not.
 pub const PtyLoginEnd = @import("pty_login_end.zig").PtyLoginEnd;
+/// A run of raw terminal bytes, and the offset that follows it.
 pub const PtyRawSlice = @import("pty_raw_slice.zig").PtyRawSlice;
+/// A CLI on a pseudo-terminal, and what it has printed.
 pub const PtySession = @import("pty_session.zig").PtySession;
 /// How `PtySession.init` starts its program: argv, directory, output kept.
 pub const PtySessionOptions = @import("pty_session_options.zig").PtySessionOptions;

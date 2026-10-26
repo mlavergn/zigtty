@@ -28,13 +28,11 @@ pub const ScreenCapture = struct {
 
     /// Constructs a capture bound to the process's capabilities.
     ///
-    /// Parameters:
     /// - `allocator`: backs the session and the screen.
     /// - `io`: IO interface for the session.
     /// - `environ`: this process's environment, which the program inherits.
-    ///
-    /// Return: the capture; the error union is reserved for the lifecycle
-    /// convention.
+    /// - Returns: the capture; the error union is reserved for the lifecycle
+    ///   convention.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -44,24 +42,20 @@ pub const ScreenCapture = struct {
 
     /// Releases nothing; each `run` frees its own session.
     ///
-    /// Parameters:
     /// - `self`: the capture.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         _ = self;
     }
 
     /// Runs `argv` and writes its screen to `writer`.
     ///
-    /// Parameters:
     /// - `self`: the capture.
     /// - `writer`: where the screen goes; flushed.
     /// - `argv`: the program and its arguments.
     /// - `wait_ms`: the longest to wait, or null for `default_wait_ms`.
-    ///
-    /// Return: the program's exit code, or 0 when it was still running and
-    /// was ended; propagates the session's failures.
+    /// - Returns: the program's exit code, or 0 when it was still running and
+    ///   was ended; propagates the session's failures.
     pub fn run(self: *const Self, writer: *std.Io.Writer, argv: []const []const u8, wait_ms: ?u32) !u8 {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -94,18 +88,30 @@ pub const ScreenCapture = struct {
     }
 
     /// Waits until the program exits, its output pauses for `quiet_ms`
-    /// after it has drawn something, or `wait_ms` passes.
+    /// after it has drawn something, or `wait_ms` passes, measured on the
+    /// clock.
+    ///
+    /// - `self`: the capture.
+    /// - `session`: the running program.
+    /// - `wait_ms`: the longest to wait.
+    /// - Returns: nothing; propagates the session's failure.
     fn settle(self: *const Self, session: *mod.PtySession, wait_ms: u32) !void {
-        var offset: usize = 0;
-        var quiet: u32 = 0;
-        var waited: u32 = 0;
-        while (waited < wait_ms) : (waited += poll_ms) {
+        const start = std.Io.Clock.awake.now(self.io);
+        var total: usize = 0;
+        var changed = start;
+        while (true) {
             if (session.exitStatus() != null) return;
-            var fresh = try session.rawSinceOwned(self.allocator, offset);
-            defer fresh.deinit();
-            quiet = if (fresh.bytes.len > 0) 0 else quiet + poll_ms;
-            offset = fresh.offset;
-            if (offset > 0 and quiet >= quiet_ms) return;
+            // Only how much has arrived: asking from past the end copies
+            // nothing, however much the program draws.
+            var seen = try session.rawSinceOwned(self.allocator, std.math.maxInt(usize));
+            defer seen.deinit();
+            const now = std.Io.Clock.awake.now(self.io);
+            if (seen.offset != total) {
+                total = seen.offset;
+                changed = now;
+            }
+            if (total > 0 and changed.durationTo(now).toMilliseconds() >= quiet_ms) return;
+            if (start.durationTo(now).toMilliseconds() >= wait_ms) break;
             try self.io.sleep(.fromMilliseconds(poll_ms), .awake);
         }
         log.debug("still drawing after {d} ms", .{wait_ms});

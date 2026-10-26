@@ -68,7 +68,7 @@ pub const VtDecoder = struct {
 
     /// Constructs a decoder in its initial state.
     ///
-    /// Return: the decoder.
+    /// - Returns: the decoder.
     pub fn init() !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -78,23 +78,19 @@ pub const VtDecoder = struct {
 
     /// Releases nothing; the decoder is allocation-free.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         _ = self;
     }
 
     /// Feeds a chunk of terminal output, emitting one event per decoded item.
     ///
-    /// Parameters:
     /// - `self`: the decoder, whose state carries across calls.
     /// - `bytes`: the chunk to decode; may end mid-sequence.
     /// - `context`: opaque value forwarded to `emit`.
     /// - `emit`: receives each decoded event in stream order; events borrow their bytes.
-    ///
-    /// Return: nothing; propagates whatever `emit` returns.
+    /// - Returns: nothing; propagates whatever `emit` returns.
     pub fn decode(self: *Self, bytes: []const u8, context: anytype, comptime emit: fn (@TypeOf(context), mod.VtEvent) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
         var index: usize = 0;
         while (index < bytes.len) {
@@ -202,10 +198,8 @@ pub const VtDecoder = struct {
 
     /// Returns the decoder to its initial state, discarding any half-consumed sequence.
     ///
-    /// Parameters:
     /// - `self`: the decoder to reset.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn reset(self: *Self) void {
         self.state = .ground;
         self.resetSequence();
@@ -213,13 +207,11 @@ pub const VtDecoder = struct {
 
     /// Emits the event for a C0 control byte, or begins an escape sequence.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
     /// - `byte`: the control byte.
     /// - `context`: value forwarded to `emit`.
     /// - `emit`: receives the decoded event.
-    ///
-    /// Return: nothing; propagates whatever `emit` returns.
+    /// - Returns: nothing; propagates whatever `emit` returns.
     fn decodeControl(self: *Self, byte: u8, context: anytype, comptime emit: fn (@TypeOf(context), mod.VtEvent) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
         switch (byte) {
             0x1b => self.state = .escape,
@@ -236,13 +228,11 @@ pub const VtDecoder = struct {
 
     /// Consumes one byte of a CSI sequence, emitting the sequence when it completes.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
     /// - `byte`: the next byte of the sequence.
     /// - `context`: value forwarded to `emit`.
     /// - `emit`: receives the completed sequence.
-    ///
-    /// Return: true when the sequence is complete or aborted; propagates whatever `emit` returns.
+    /// - Returns: true when the sequence is complete or aborted; propagates whatever `emit` returns.
     fn decodeCsiByte(self: *Self, byte: u8, context: anytype, comptime emit: fn (@TypeOf(context), mod.VtEvent) std.mem.Allocator.Error!void) std.mem.Allocator.Error!bool {
         switch (byte) {
             '0'...'9' => {
@@ -291,10 +281,8 @@ pub const VtDecoder = struct {
 
     /// Commits the parameter under construction.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn pushParam(self: *Self) void {
         if (self.param_count < max_params) {
             self.params[self.param_count] = std.math.lossyCast(u16, self.param_value);
@@ -306,11 +294,9 @@ pub const VtDecoder = struct {
 
     /// Appends a byte to the OSC payload, truncating at `max_osc_payload`.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
     /// - `byte`: the payload byte to retain.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn appendOsc(self: *Self, byte: u8) void {
         if (self.osc_len < self.osc_buffer.len) {
             self.osc_buffer[self.osc_len] = byte;
@@ -323,12 +309,10 @@ pub const VtDecoder = struct {
 
     /// Emits the collected OSC with its leading numeric command split off.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
     /// - `context`: value forwarded to `emit`.
     /// - `emit`: receives the completed command.
-    ///
-    /// Return: nothing; propagates whatever `emit` returns.
+    /// - Returns: nothing; propagates whatever `emit` returns.
     fn emitOsc(self: *Self, context: anytype, comptime emit: fn (@TypeOf(context), mod.VtEvent) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
         const payload = self.osc_buffer[0..self.osc_len];
 
@@ -347,10 +331,8 @@ pub const VtDecoder = struct {
 
     /// Clears per-sequence state, leaving the scanner state alone.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn resetSequence(self: *Self) void {
         self.param_count = 0;
         self.param_value = 0;
@@ -364,10 +346,8 @@ pub const VtDecoder = struct {
 
     /// Reports whether a byte belongs in a text run.
     ///
-    /// Parameters:
     /// - `byte`: the byte to classify.
-    ///
-    /// Return: true when the byte belongs in a text run.
+    /// - Returns: true when the byte belongs in a text run.
     fn isPrintable(byte: u8) bool {
         // Includes UTF-8 lead and continuation bytes: the decoder works in
         // bytes, so multi-byte characters pass through untouched.
@@ -387,20 +367,16 @@ const TestRecorder = struct {
 
     /// Constructs an empty recorder.
     ///
-    /// Parameters:
     /// - `allocator`: owns every recorded item; must outlive the recorder.
-    ///
-    /// Return: the recorder.
+    /// - Returns: the recorder.
     fn init(allocator: std.mem.Allocator) Self {
         return Self{ .allocator = allocator };
     }
 
     /// Frees every recorded item.
     ///
-    /// Parameters:
     /// - `self`: the recorder.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn deinit(self: *Self) void {
         for (self.items.items) |item| self.allocator.free(item);
         self.items.deinit(self.allocator);
@@ -408,22 +384,18 @@ const TestRecorder = struct {
 
     /// Records one event in readable form; the decoder's `emit` callback.
     ///
-    /// Parameters:
     /// - `self`: the recorder.
     /// - `event`: the decoded event.
-    ///
-    /// Return: nothing; `error.OutOfMemory`.
+    /// - Returns: nothing; `error.OutOfMemory`.
     fn record(self: *Self, event: mod.VtEvent) std.mem.Allocator.Error!void {
         return self.recordInner(event) catch error.OutOfMemory;
     }
 
     /// Records one event; `record` maps its failures.
     ///
-    /// Parameters:
     /// - `self`: the recorder.
     /// - `event`: the decoded event.
-    ///
-    /// Return: nothing; propagates allocation and writer failures.
+    /// - Returns: nothing; propagates allocation and writer failures.
     fn recordInner(self: *Self, event: mod.VtEvent) !void {
         // Coalesce adjacent text, so a trace reflects what was decoded rather
         // than how the input happened to be chunked.
@@ -460,10 +432,8 @@ const TestRecorder = struct {
 
     /// Joins the recorded items with spaces.
     ///
-    /// Parameters:
     /// - `self`: the recorder.
-    ///
-    /// Return: the joined trace, caller-owned via `self.allocator`; propagates allocation failure.
+    /// - Returns: the joined trace, caller-owned via `self.allocator`; propagates allocation failure.
     fn joined(self: *const Self) ![]u8 {
         return std.mem.join(self.allocator, " ", self.items.items);
     }
@@ -471,11 +441,9 @@ const TestRecorder = struct {
 
 /// Decodes `input` in one call and renders the event trace.
 ///
-/// Parameters:
 /// - `allocator`: owns the returned trace.
 /// - `input`: the bytes to decode.
-///
-/// Return: the space-separated trace, caller-owned; propagates allocation failure.
+/// - Returns: the space-separated trace, caller-owned; propagates allocation failure.
 fn traceOwned(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var recorder = TestRecorder.init(allocator);
     defer recorder.deinit();
@@ -488,11 +456,9 @@ fn traceOwned(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 
 /// Decodes `input` one byte per call and renders the event trace.
 ///
-/// Parameters:
 /// - `allocator`: owns the returned trace.
 /// - `input`: the bytes to decode.
-///
-/// Return: the space-separated trace, caller-owned; propagates allocation failure.
+/// - Returns: the space-separated trace, caller-owned; propagates allocation failure.
 fn traceByteByByteOwned(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var recorder = TestRecorder.init(allocator);
     defer recorder.deinit();

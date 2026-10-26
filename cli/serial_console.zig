@@ -32,21 +32,22 @@ pub const SerialConsole = struct {
     sink: ?mod.TtySink = null,
     /// Set when the operator leaves, so the reader stops.
     leaving: std.atomic.Value(bool) = .init(false),
+    /// The device failed, went away, or would not take a key: `run` reports
+    /// it in its exit status.
+    failed: std.atomic.Value(bool) = .init(false),
     /// The device's last byte was a CR, so an LF that starts the next chunk
     /// already ends its line. Used by the reader only.
     after_cr: bool = false,
 
     /// Opens the device.
     ///
-    /// Parameters:
     /// - `io`: IO interface for the device, this terminal and the reader.
     /// - `device`: its path, or null for the first USB-serial adapter
     ///   (`SerialPort.findUsb`).
     /// - `path_buffer`: holds the path found; must outlive the console.
     /// - `baud`: the line rate, or null for `default_baud`.
-    ///
-    /// Return: the console; `error.NoDevice` when none was named or found;
-    /// propagates `SerialPort.init`'s failures.
+    /// - Returns: the console; `error.NoDevice` when none was named or found;
+    ///   propagates `SerialPort.init`'s failures.
     pub fn init(io: std.Io, device: ?[]const u8, path_buffer: []u8, baud: ?u32) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -58,22 +59,20 @@ pub const SerialConsole = struct {
 
     /// Closes the device.
     ///
-    /// Parameters:
     /// - `self`: the console.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         self.port.deinit();
     }
 
     /// Runs the console until the operator leaves or the device goes away.
     ///
-    /// Parameters:
     /// - `self`: the console, at the address it keeps until `deinit`.
     /// - `writer`: where the greeting goes; flushed before the console starts.
-    ///
-    /// Return: nothing; propagates terminal and task failures.
-    pub fn run(self: *Self, writer: *std.Io.Writer) !void {
+    /// - Returns: the exit status: 0 when the operator left, 1 when the
+    ///   device or this terminal failed or the device went away; propagates
+    ///   terminal and task failures.
+    pub fn run(self: *Self, writer: *std.Io.Writer) !u8 {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         var client = try mod.TtyClient.init(self.io);
@@ -84,10 +83,14 @@ pub const SerialConsole = struct {
         try writer.flush();
 
         var reader = try self.io.concurrent(Self.pump, .{self});
-        _ = client.attach(self.remote()) catch |err| log.warn("terminal failed [{t}]", .{err});
+        _ = client.attach(self.remote()) catch |err| {
+            log.warn("terminal failed [{t}]", .{err});
+            self.failed.store(true, .release);
+        };
         self.leaving.store(true, .release);
         reader.await(self.io);
         client.endLine();
+        return if (self.failed.load(.acquire)) 1 else 0;
     }
 
     /// The reader: the device's output to the sink, until the operator
@@ -102,11 +105,16 @@ pub const SerialConsole = struct {
                 error.Timeout => continue,
                 else => {
                     log.warn("the device failed [{t}]", .{err});
+                    self.failed.store(true, .release);
                     break;
                 },
             };
             // The other end has gone: a USB adapter unplugged.
-            if (count == 0) break;
+            if (count == 0) {
+                log.warn("the device went away", .{});
+                self.failed.store(true, .release);
+                break;
+            }
             var out: std.Io.Writer = .fixed(&shown);
             Self.expandNewlines(&out, buffer[0..count], &self.after_cr) catch |err| {
                 log.warn("device output not shown [{t}]", .{err});
@@ -118,24 +126,36 @@ pub const SerialConsole = struct {
     }
 
     /// Where the client's keys go: the device. A size means nothing to it.
+    ///
+    /// - `self`: the console, which must stay at one address while the
+    ///   remote is in use.
+    /// - Returns: the remote.
     fn remote(self: *Self) mod.TtyRemote {
         return .{ .context = self, .inputFn = Self.input, .resizeFn = Self.resize };
     }
 
+    /// Sends typed keys to the device (`TtyRemote.inputFn`).
+    ///
+    /// - `context`: the console.
+    /// - `bytes`: the keys, each Return as the device's line ending.
+    /// - Returns: nothing; propagates the device's failure.
     fn input(context: *anyopaque, bytes: []const u8) anyerror!void {
         const self: *Self = @ptrCast(@alignCast(context));
-        return self.port.writeTyped(bytes);
+        // `attach` ends the session on a failed write, without a word.
+        self.port.writeTyped(bytes) catch |err| {
+            log.warn("the device did not take the keys [{t}]", .{err});
+            self.failed.store(true, .release);
+            return err;
+        };
     }
 
     /// Writes `bytes` with each bare LF (one no CR comes right before) as
     /// CR LF.
     ///
-    /// Parameters:
     /// - `writer`: where the bytes go.
     /// - `bytes`: a chunk of the device's output.
     /// - `after_cr`: whether the chunk before ended with a CR; updated.
-    ///
-    /// Return: nothing; propagates the writer's failure.
+    /// - Returns: nothing; propagates the writer's failure.
     fn expandNewlines(writer: *std.Io.Writer, bytes: []const u8, after_cr: *bool) std.Io.Writer.Error!void {
         for (bytes) |byte| {
             if (byte == '\n' and !after_cr.*) try writer.writeByte('\r');
@@ -144,6 +164,11 @@ pub const SerialConsole = struct {
         }
     }
 
+    /// Ignores a new size: a device has none (`TtyRemote.resizeFn`).
+    ///
+    /// - `context`: the console.
+    /// - `cols`, `rows`: the size.
+    /// - Returns: nothing; never fails.
     fn resize(context: *anyopaque, cols: u16, rows: u16) anyerror!void {
         _ = context;
         _ = cols;
@@ -169,7 +194,8 @@ test "serial console ends when the device goes away" {
 
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try console.run(&output.writer);
+    // A device that went away is a failure, not the operator leaving.
+    try std.testing.expectEqual(@as(u8, 1), try console.run(&output.writer));
     try std.testing.expect(std.mem.startsWith(u8, output.written(), "Connected to /dev/null."));
 }
 

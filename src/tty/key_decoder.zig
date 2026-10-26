@@ -5,6 +5,7 @@ const mod = @import("module.zig");
 /// The keys a line editor tells apart.
 pub const Key = enum {
     char,
+    tab,
     enter,
     backspace,
     ctrlC,
@@ -18,9 +19,10 @@ pub const Key = enum {
     unknown,
 };
 
-/// One key, with the byte that produced it: the character for `.char`, the
-/// control byte for `.enter`, `.backspace`, `.ctrlC`, `.ctrlD` and a lone
-/// `.unknown`, ESC (0x1b) for an unknown escape sequence, and 0 for the keys
+/// One key, with the byte that produced it: the character for `.char` (a
+/// byte of one: a UTF-8 character arrives as one `.char` per byte), the
+/// control byte for `.tab`, `.enter`, `.backspace`, `.ctrlC`, `.ctrlD` and a
+/// lone `.unknown`, ESC (0x1b) for an unknown escape sequence, and 0 for the keys
 /// an escape sequence names.
 pub const KeyEvent = struct {
     const Self = @This();
@@ -50,7 +52,8 @@ const KeyDecoderState = enum {
 /// after it, so none of it turns into characters. An ESC that arrives
 /// before a sequence is done ends it as `.unknown` and starts one of its own
 /// (Option+Up with Option as Meta is ESC ESC [ A: `.unknown`, then `.up`),
-/// and a control byte inside a CSI sequence ends it as the control key. A
+/// and a control byte after an ESC, or inside a CSI or SS3 sequence, ends
+/// it as the control key. A
 /// lone ESC stays pending until the next byte; a reader that times out on it
 /// calls `cancel`.
 pub const KeyDecoder = struct {
@@ -69,12 +72,10 @@ pub const KeyDecoder = struct {
 
     /// Takes the next byte.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
     /// - `byte`: the byte typed.
-    ///
-    /// Return: the key it completes, or null while an escape sequence is
-    /// still arriving.
+    /// - Returns: the key it completes, or null while an escape sequence is
+    ///   still arriving.
     pub fn feed(self: *Self, byte: u8) ?KeyEvent {
         switch (self.state) {
             .ground => {
@@ -85,6 +86,9 @@ pub const KeyDecoder = struct {
             .escape => {
                 if (byte == esc) return unknown();
                 self.state = .ground;
+                // Esc, then a control key before the reader gave up on it
+                // (Esc then Return): the key is kept, as inside a sequence.
+                if (byte < 0x20) return classify(byte);
                 switch (byte) {
                     'b' => return .{ .key = .wordLeft, .byte = 0 },
                     'f' => return .{ .key = .wordRight, .byte = 0 },
@@ -104,6 +108,7 @@ pub const KeyDecoder = struct {
             .ss3 => {
                 if (byte == esc) return self.restart();
                 self.state = .ground;
+                if (byte < 0x20) return classify(byte);
                 return csi(&.{}, byte);
             },
             .csi => {
@@ -132,21 +137,17 @@ pub const KeyDecoder = struct {
 
     /// Whether an escape sequence has started and not finished.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
-    ///
-    /// Return: true between an ESC and the byte that ends its sequence.
+    /// - Returns: true between an ESC and the byte that ends its sequence.
     pub fn pending(self: *const Self) bool {
         return self.state != .ground;
     }
 
     /// Gives up on an escape sequence that stopped arriving.
     ///
-    /// Parameters:
     /// - `self`: the decoder.
-    ///
-    /// Return: `.unknown` for the abandoned sequence, or null when none had
-    /// started.
+    /// - Returns: `.unknown` for the abandoned sequence, or null when none had
+    ///   started.
     pub fn cancel(self: *Self) ?KeyEvent {
         if (!self.pending()) return null;
         log.debug("escape sequence cut short", .{});
@@ -156,12 +157,19 @@ pub const KeyDecoder = struct {
 
     /// Ends the sequence under way as `.unknown`, an ESC having started
     /// another.
+    ///
+    /// - `self`: the decoder.
+    /// - Returns: `.unknown`.
     fn restart(self: *Self) KeyEvent {
         self.state = .escape;
         return unknown();
     }
 
     /// Names a complete CSI sequence.
+    ///
+    /// - `params`: the bytes between `[` and the final byte.
+    /// - `final`: the final byte.
+    /// - Returns: the key, or `.unknown`.
     fn csi(params: []const u8, final: u8) KeyEvent {
         if (params.len == 0) return switch (final) {
             'A' => .{ .key = .up, .byte = 0 },
@@ -179,19 +187,26 @@ pub const KeyDecoder = struct {
     }
 
     /// Names a byte that is not part of an escape sequence.
+    ///
+    /// - `byte`: the byte.
+    /// - Returns: the key.
     fn classify(byte: u8) KeyEvent {
         const key: Key = switch (byte) {
+            '\t' => .tab,
             '\r', '\n' => .enter,
             127, 8 => .backspace,
             3 => .ctrlC,
             4 => .ctrlD,
-            0x20...0x7e => .char,
+            // UTF-8's bytes too: a line editor puts them together.
+            0x20...0x7e, 0x80...0xff => .char,
             else => .unknown,
         };
         return .{ .key = key, .byte = byte };
     }
 
     /// An escape sequence that names no key.
+    ///
+    /// - Returns: `.unknown`.
     fn unknown() KeyEvent {
         return .{ .key = .unknown, .byte = esc };
     }
@@ -225,6 +240,15 @@ test "key decoder names plain and control keys" {
     try std.testing.expectEqual(mod.KeyEvent{ .key = .char, .byte = 'q' }, decoder.feed('q').?);
 }
 
+test "key decoder passes tab and UTF-8 through" {
+    var keys: [8]mod.Key = undefined;
+    // Tab, then é (C3 A9): one `.char` per byte.
+    try std.testing.expectEqualSlices(mod.Key, &.{ .tab, .char, .char, .char }, decodeAll("\t\xc3\xa9a", &keys));
+
+    var decoder: mod.KeyDecoder = .{};
+    try std.testing.expectEqual(mod.KeyEvent{ .key = .char, .byte = 0xc3 }, decoder.feed(0xc3).?);
+}
+
 test "key decoder names arrows and word motion" {
     var keys: [8]mod.Key = undefined;
     try std.testing.expectEqualSlices(mod.Key, &.{ .up, .down, .right, .left }, decodeAll("\x1b[A\x1b[B\x1b[C\x1b[D", &keys));
@@ -238,8 +262,10 @@ test "key decoder starts over at an ESC that arrives before a sequence is done" 
     // ESC ESC [ A (Option+Up as Meta), then ESC inside a CSI and an SS3
     // sequence: each abandoned one unknown, the next decoded whole.
     try std.testing.expectEqualSlices(mod.Key, &.{ .unknown, .up, .unknown, .down, .unknown, .left }, decodeAll("\x1b\x1b[A\x1b[1\x1b[B\x1bO\x1b[D", &keys));
-    // A control key inside a CSI sequence is kept; the sequence is dropped.
+    // A control key inside a CSI or SS3 sequence, or right after an ESC, is
+    // kept; the sequence is dropped.
     try std.testing.expectEqualSlices(mod.Key, &.{ .enter, .char }, decodeAll("\x1b[1\ra", &keys));
+    try std.testing.expectEqualSlices(mod.Key, &.{ .enter, .tab, .ctrlC }, decodeAll("\x1b\r\x1bO\t\x1b\x03", &keys));
 }
 
 test "key decoder reports unknown sequences and a cut-short escape" {

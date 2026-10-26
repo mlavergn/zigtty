@@ -113,7 +113,6 @@ pub const WindowsPty = struct {
 
     /// Starts `argv` on a new pseudo console.
     ///
-    /// Parameters:
     /// - `allocator`: allocator for the call's scratch.
     /// - `io`: unused: the console's own waits keep time here. Taken so
     ///   both backends start alike (`PosixPty` keeps it).
@@ -121,10 +120,9 @@ pub const WindowsPty = struct {
     /// - `environ_map`: the program's whole environment.
     /// - `cwd`: the directory it starts in, or null for this process's.
     /// - `cols`, `rows`: the console's size.
-    ///
-    /// Return: the running shell; `error.TtyUnavailable` for an empty
-    /// `argv`, or when the console or the process could not be created;
-    /// propagates allocation failure.
+    /// - Returns: the running shell; `error.TtyUnavailable` for an empty
+    ///   `argv`, or when the console or the process could not be created;
+    ///   propagates allocation failure.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, environ_map: *const std.process.Environ.Map, cwd: ?[]const u8, cols: u16, rows: u16) !Self {
         _ = io;
         if (argv.len == 0) return error.TtyUnavailable;
@@ -220,16 +218,15 @@ pub const WindowsPty = struct {
 
     /// Closes the console and the handles, ending the shell if it still runs.
     ///
-    /// Parameters:
     /// - `self`: the terminal; nothing may be reading it.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
+        // The output first: before Windows 11 24H2, closing the console waits
+        // for output nobody is left to read, and so would a `watch` callback
+        // closing it now, which the unregistering below waits for.
+        std.os.windows.CloseHandle(self.output);
         // Waits for a callback in progress, so it never runs on freed memory.
         if (self.exit_wait) |registered| _ = Kernel32.UnregisterWaitEx(registered, std.os.windows.INVALID_HANDLE_VALUE);
-        // The output first: before Windows 11 24H2, closing the console waits
-        // for output nobody is left to read.
-        std.os.windows.CloseHandle(self.output);
         self.closeConsole();
         std.os.windows.CloseHandle(self.input);
         std.os.windows.CloseHandle(self.thread);
@@ -239,12 +236,10 @@ pub const WindowsPty = struct {
 
     /// Reads what the shell drew.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
     /// - `buffer`: where to put it.
-    ///
-    /// Return: the bytes read; 0 once the console has closed (its end of
-    /// the pipe gone); `error.TtyUnavailable` for any other failure.
+    /// - Returns: the bytes read; 0 once the console has closed (its end of
+    ///   the pipe gone); `error.TtyUnavailable` for any other failure.
     pub fn read(self: *Self, buffer: []u8) !usize {
         var count: u32 = 0;
         const size: u32 = @intCast(@min(buffer.len, std.math.maxInt(u32)));
@@ -260,11 +255,9 @@ pub const WindowsPty = struct {
 
     /// Writes what the operator typed.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
     /// - `bytes`: the input.
-    ///
-    /// Return: nothing; `error.TtyUnavailable` once the console is gone.
+    /// - Returns: nothing; `error.TtyUnavailable` once the console is gone.
     pub fn write(self: *const Self, bytes: []const u8) !void {
         var done: usize = 0;
         while (done < bytes.len) {
@@ -277,11 +270,9 @@ pub const WindowsPty = struct {
 
     /// Changes the console's size.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
     /// - `cols`, `rows`: the new size.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn resize(self: *Self, cols: u16, rows: u16) void {
         self.acquire();
         defer self.lock.unlock();
@@ -292,11 +283,9 @@ pub const WindowsPty = struct {
     /// Closes the console when the shell exits, so `read` then reaches the
     /// end.
     ///
-    /// Parameters:
     /// - `self`: the terminal, at the address it keeps until `deinit`.
-    ///
-    /// Return: nothing; when the wait cannot be registered, `read` ends only
-    /// on `hangup`.
+    /// - Returns: nothing; when the wait cannot be registered, `read` ends only
+    ///   on `hangup`.
     pub fn watch(self: *Self) void {
         if (!Kernel32.RegisterWaitForSingleObject(&self.exit_wait, self.process, Self.onExit, self, Kernel32.infinite, Kernel32.wt_execute_only_once).toBool()) {
             log.warn("could not watch the shell; its terminal closes on hangup only", .{});
@@ -307,10 +296,8 @@ pub const WindowsPty = struct {
     /// Hangs up: closes the console, which ends the shell and, once its
     /// output is drained, `read`.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn hangup(self: *Self) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -321,10 +308,8 @@ pub const WindowsPty = struct {
     /// its output: `watch`'s callback closes the console once the shell has
     /// exited, and `read` then reaches the end.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn terminate(self: *Self) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -335,10 +320,8 @@ pub const WindowsPty = struct {
     /// shell alone without one. The console stays open; `watch`'s callback
     /// closes it once the shell has exited.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn kill(self: *Self) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -351,21 +334,17 @@ pub const WindowsPty = struct {
 
     /// Reports whether the shell has exited, without waiting.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: true once it has exited.
+    /// - Returns: true once it has exited.
     pub fn exited(self: *const Self) bool {
         return Kernel32.WaitForSingleObject(self.process, 0) == Kernel32.wait_object_0;
     }
 
     /// Waits for the shell to exit, as `wait` does, and says how it ended.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: its exit code; one past 255 (an `NTSTATUS` such as
-    /// `STATUS_CONTROL_C_EXIT`) is `.unknown`, carrying the whole code.
+    /// - Returns: its exit code; one past 255 (an `NTSTATUS` such as
+    ///   `STATUS_CONTROL_C_EXIT`) is `.unknown`, carrying the whole code.
     pub fn waitTerm(self: *Self) std.process.Child.Term {
         const code: u32 = @bitCast(self.wait() orelse return .{ .unknown = 0 });
         return if (code <= std.math.maxInt(u8)) .{ .exited = @intCast(code) } else .{ .unknown = code };
@@ -374,10 +353,8 @@ pub const WindowsPty = struct {
     /// Waits for the shell to exit, terminating it if it lingers after a
     /// hangup.
     ///
-    /// Parameters:
     /// - `self`: the terminal.
-    ///
-    /// Return: its exit status.
+    /// - Returns: its exit status.
     pub fn wait(self: *Self) ?i32 {
         var lingered: u32 = 0;
         while (Kernel32.WaitForSingleObject(self.process, wait_slice_ms) == Kernel32.wait_timeout) {
@@ -411,7 +388,7 @@ pub const WindowsPty = struct {
     /// How many processes are alive in the shell's job: the shell and what
     /// it started.
     ///
-    /// Return: the count; null without a job or when it cannot be read.
+    /// - Returns: the count; null without a job or when it cannot be read.
     fn jobProcesses(self: *const Self) ?u32 {
         const job = self.job orelse return null;
         var info: JobAccounting = undefined;
@@ -421,8 +398,9 @@ pub const WindowsPty = struct {
 
     /// Puts a suspended process in a job of its own.
     ///
-    /// Return: the job; null when the system refused one (the process then
-    /// runs without).
+    /// - `process`: the suspended process.
+    /// - Returns: the job; null when the system refused one (the process then
+    ///   runs without).
     fn joinJob(process: std.os.windows.HANDLE) ?std.os.windows.HANDLE {
         const job = Kernel32.CreateJobObjectW(null, null) orelse {
             log.debug("could not create a job", .{});
@@ -437,6 +415,9 @@ pub const WindowsPty = struct {
     }
 
     /// The thread-pool callback `watch` registers: the shell exited.
+    ///
+    /// - `context`: the terminal.
+    /// - `timed_out`: never set: the wait has no timeout.
     fn onExit(context: ?*anyopaque, timed_out: std.os.windows.BOOLEAN) callconv(.winapi) void {
         _ = timed_out;
         const self: *Self = @ptrCast(@alignCast(context.?));
@@ -448,12 +429,10 @@ pub const WindowsPty = struct {
     /// `std.process.spawn` follows, whose builder std keeps private. Not for
     /// batch files, which `cmd.exe` splits by rules of its own.
     ///
-    /// Parameters:
     /// - `allocator`: owns the line.
     /// - `argv`: the program and its arguments.
-    ///
-    /// Return: the line; `error.TtyUnavailable` for a program path holding a
-    /// `"`, which no quoting carries; propagates allocation failure.
+    /// - Returns: the line; `error.TtyUnavailable` for a program path holding a
+    ///   `"`, which no quoting carries; propagates allocation failure.
     fn commandLine(allocator: std.mem.Allocator, argv: []const []const u8) ![]u8 {
         var line: std.ArrayList(u8) = .empty;
         for (argv, 0..) |arg, index| {
@@ -507,6 +486,9 @@ pub const WindowsPty = struct {
     }
 
     /// A console size.
+    ///
+    /// - `cols`, `rows`: the size.
+    /// - Returns: the size as a `COORD`.
     fn coord(cols: u16, rows: u16) std.os.windows.COORD {
         return .{ .X = @intCast(@min(cols, std.math.maxInt(i16))), .Y = @intCast(@min(rows, std.math.maxInt(i16))) };
     }

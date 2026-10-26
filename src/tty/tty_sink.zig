@@ -15,23 +15,19 @@ pub const TtySink = struct {
 
     /// Hands the shell's output on.
     ///
-    /// Parameters:
     /// - `self`: the sink.
     /// - `bytes`: the output.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn write(self: Self, bytes: []const u8) void {
         self.writeFn(self.context, bytes);
     }
 
     /// Reports that the terminal ended.
     ///
-    /// Parameters:
     /// - `self`: the sink.
     /// - `code`: the shell's exit status; null when its connection dropped or
     ///   a signal ended it.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn exit(self: Self, code: ?i32) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 

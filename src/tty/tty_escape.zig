@@ -26,13 +26,11 @@ pub const TtyEscape = struct {
 
     /// Filters `input`.
     ///
-    /// Parameters:
     /// - `self`: the filter.
     /// - `input`: what was typed.
     /// - `out`: room for at least `input.len + 1` bytes.
-    ///
-    /// Return: what to send, and whether to detach; bytes after a detach are
-    /// dropped.
+    /// - Returns: what to send, and whether to detach; bytes after a detach are
+    ///   dropped.
     pub fn feed(self: *Self, input: []const u8, out: []u8) EscapedInput {
         var length: usize = 0;
         for (input) |byte| {

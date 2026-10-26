@@ -50,6 +50,7 @@ pub const PtySession = struct {
     /// fit, and a size it never hears about again would wrap every line
     /// against a pane of a different width.
     pub const initial_columns: u16 = 120;
+    /// Rows the terminal starts at; see `initial_columns`.
     pub const initial_rows: u16 = 40;
 
     allocator: std.mem.Allocator,
@@ -85,13 +86,11 @@ pub const PtySession = struct {
 
     /// Starts a program with its arguments on a new pseudoterminal, as `options` says; `start` then begins capturing its output.
     ///
-    /// Parameters:
     /// - `allocator`: backs the session's buffers; must outlive it.
     /// - `io`: IO capability for spawning and reading.
     /// - `environ_map`: full child environment; borrowed, and `TERM` is set on it.
     /// - `options`: argv, directory, output kept.
-    ///
-    /// Return: the session, its program running; caller stores it, calls `start` once it has its final address, and `deinit`; `error.TtyUnavailable` when the program cannot be found or started, `error.OutOfMemory`.
+    /// - Returns: the session, its program running; caller stores it, calls `start` once it has its final address, and `deinit`; `error.TtyUnavailable` when the program cannot be found or started, `error.OutOfMemory`.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, environ_map: *std.process.Environ.Map, options: mod.PtySessionOptions) !Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -123,10 +122,8 @@ pub const PtySession = struct {
 
     /// Stops the CLI and releases everything the session owns.
     ///
-    /// Parameters:
     /// - `self`: the session to tear down; invalid afterwards.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
         self.alive.store(false, .release);
 
@@ -145,10 +142,8 @@ pub const PtySession = struct {
 
     /// Begins capturing the CLI's output on a reader task.
     ///
-    /// Parameters:
     /// - `self`: the session, at the address it keeps until `deinit` (the reader holds it).
-    ///
-    /// Return: nothing; `error.TtyUnavailable` when the reader task is refused (the caller still calls `deinit`).
+    /// - Returns: nothing; `error.TtyUnavailable` when the reader task is refused (the caller still calls `deinit`).
     pub fn start(self: *Self) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -166,11 +161,9 @@ pub const PtySession = struct {
     /// one, and a Ctrl-C or Ctrl-D in it would reach the CLI as a key.
     /// `sendKeys` sends keys.
     ///
-    /// Parameters:
     /// - `self`: the running session.
     /// - `prompt`: text to send; borrowed.
-    ///
-    /// Return: nothing; `error.EmptyInput` when nothing but control bytes is left, `error.InputTooLong` past `max_prompt_len`, `error.TtyClosed` once the CLI has exited, `error.TtyUnavailable` when the write fails, `error.OutOfMemory`.
+    /// - Returns: nothing; `error.EmptyInput` when nothing but control bytes is left, `error.InputTooLong` past `max_prompt_len`, `error.TtyClosed` once the CLI has exited, `error.TtyUnavailable` when the write fails, `error.OutOfMemory`.
     pub fn send(self: *const Self, prompt: []const u8) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -205,11 +198,9 @@ pub const PtySession = struct {
 
     /// Writes bytes to the CLI unmodified, as keys typed at its terminal.
     ///
-    /// Parameters:
     /// - `self`: the running session.
     /// - `bytes`: what a terminal would send for the keys; borrowed.
-    ///
-    /// Return: nothing; `error.TtyClosed` when the CLI has exited, `error.TtyUnavailable` when the write fails.
+    /// - Returns: nothing; `error.TtyClosed` when the CLI has exited, `error.TtyUnavailable` when the write fails.
     pub fn sendKeys(self: *const Self, bytes: []const u8) !void {
         // Not through `send`: its normalisation, bracketed paste and submit CR
         // are right for a prompt and wrong for a forwarded key.
@@ -222,10 +213,8 @@ pub const PtySession = struct {
 
     /// Sends Ctrl-C to the CLI as a keystroke.
     ///
-    /// Parameters:
     /// - `self`: the running session.
-    ///
-    /// Return: nothing; `error.TtyClosed` when the CLI has exited, `error.TtyUnavailable` when the write fails.
+    /// - Returns: nothing; `error.TtyClosed` when the CLI has exited, `error.TtyUnavailable` when the write fails.
     pub fn interrupt(self: *const Self) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -236,10 +225,8 @@ pub const PtySession = struct {
 
     /// Sends the Esc key to the CLI.
     ///
-    /// Parameters:
     /// - `self`: the running session.
-    ///
-    /// Return: nothing; `error.TtyClosed` when the CLI has exited, `error.TtyUnavailable` when the write fails.
+    /// - Returns: nothing; `error.TtyClosed` when the CLI has exited, `error.TtyUnavailable` when the write fails.
     pub fn escape(self: *const Self) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -250,10 +237,8 @@ pub const PtySession = struct {
     ///
     /// The session stays: its output is still read (on Windows, what the console already holds), and the reader reports how the program ended, so `exitStatus` then says.
     ///
-    /// Parameters:
     /// - `self`: the session.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     pub fn terminate(self: *Self) void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -262,10 +247,8 @@ pub const PtySession = struct {
 
     /// Says how the program ended, once the reader has reaped it.
     ///
-    /// Parameters:
     /// - `self`: the session.
-    ///
-    /// Return: its exit code or signal; null while it runs.
+    /// - Returns: its exit code or signal; null while it runs.
     pub fn exitStatus(self: *Self) ?std.process.Child.Term {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -274,10 +257,8 @@ pub const PtySession = struct {
 
     /// Counts the raw bytes dropped off the front to keep the output bounded.
     ///
-    /// Parameters:
     /// - `self`: the session.
-    ///
-    /// Return: how many bytes `rawSnapshotOwned` no longer holds.
+    /// - Returns: how many bytes `rawSnapshotOwned` no longer holds.
     pub fn rawDropped(self: *Self) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -286,11 +267,9 @@ pub const PtySession = struct {
 
     /// Renders what is currently on the session's screen as text.
     ///
-    /// Parameters:
     /// - `self`: the session.
     /// - `allocator`: owns the returned text.
-    ///
-    /// Return: the screen text, caller-owned; `error.OutOfMemory`.
+    /// - Returns: the screen text, caller-owned; `error.OutOfMemory`.
     pub fn snapshotOwned(self: *Self, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         // A terminal repaints in place, so overwritten lines are gone rather
         // than kept above their replacement.
@@ -301,11 +280,9 @@ pub const PtySession = struct {
 
     /// Copies all raw terminal bytes still retained.
     ///
-    /// Parameters:
     /// - `self`: the session.
     /// - `allocator`: owns the returned copy.
-    ///
-    /// Return: the raw bytes, caller-owned; `error.OutOfMemory`.
+    /// - Returns: the raw bytes, caller-owned; `error.OutOfMemory`.
     pub fn rawSnapshotOwned(self: *Self, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -314,12 +291,10 @@ pub const PtySession = struct {
 
     /// Copies the raw terminal bytes produced after `offset`.
     ///
-    /// Parameters:
     /// - `self`: the session.
     /// - `allocator`: owns the returned bytes.
     /// - `offset`: total bytes the reader has already seen; `0` for everything retained.
-    ///
-    /// Return: the new bytes and the offset to resume from, which the caller `deinit`s; `error.OutOfMemory`.
+    /// - Returns: the new bytes and the offset to resume from, which the caller `deinit`s; `error.OutOfMemory`.
     pub fn rawSinceOwned(self: *Self, allocator: std.mem.Allocator, offset: usize) std.mem.Allocator.Error!mod.PtyRawSlice {
         // An emulator is fed a stream, not a snapshot: replaying bytes it has
         // rendered would re-run their escapes. Asking only for what is new also
@@ -340,12 +315,10 @@ pub const PtySession = struct {
 
     /// Resizes the terminal and its screen model; the program gets `SIGWINCH`.
     ///
-    /// Parameters:
     /// - `self`: the running session.
     /// - `columns`: visible columns; clamped to `1..VtScreen.max_dimension`.
     /// - `rows`: visible rows; clamped the same way.
-    ///
-    /// Return: nothing; `error.TtyClosed` when the CLI has exited, `error.OutOfMemory` (the terminal keeps its size).
+    /// - Returns: nothing; `error.TtyClosed` when the CLI has exited, `error.OutOfMemory` (the terminal keeps its size).
     pub fn resize(self: *Self, columns: u16, rows: u16) !void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
@@ -366,16 +339,17 @@ pub const PtySession = struct {
 
     /// Reports whether the CLI is still running.
     ///
-    /// Parameters:
     /// - `self`: the session to check.
-    ///
-    /// Return: true while the CLI is running.
+    /// - Returns: true while the CLI is running.
     pub fn isAlive(self: *const Self) bool {
         return self.alive.load(.acquire);
     }
 
     /// A size the screen can model, so the terminal is never wider or taller
     /// than the screen that follows it.
+    ///
+    /// - `size`: the size asked for.
+    /// - Returns: `size`, each side clamped to `VtScreen.max_dimension`.
     fn screenSize(size: mod.tty.TerminalSize) mod.tty.TerminalSize {
         const limit = mod.vt.VtScreen.max_dimension;
         return .{ .cols = std.math.clamp(size.cols, 1, limit), .rows = std.math.clamp(size.rows, 1, limit) };
@@ -384,11 +358,9 @@ pub const PtySession = struct {
     /// Writes text with every CRLF or bare CR collapsed to a single LF, and
     /// every other control byte but tab dropped (`isPromptByte`).
     ///
-    /// Parameters:
     /// - `writer`: destination for the normalized text.
     /// - `text`: the text to write.
-    ///
-    /// Return: nothing; propagates writer errors.
+    /// - Returns: nothing; propagates writer errors.
     fn writeNormalized(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
         var i: usize = 0;
         while (i < text.len) : (i += 1) {
@@ -405,10 +377,8 @@ pub const PtySession = struct {
     /// Reports whether a byte belongs in a prompt: anything but a control
     /// byte (C0 or DEL), except tab and the line breaks.
     ///
-    /// Parameters:
     /// - `byte`: the byte to classify.
-    ///
-    /// Return: true when `send` keeps it.
+    /// - Returns: true when `send` keeps it.
     fn isPromptByte(byte: u8) bool {
         return switch (byte) {
             '\t', '\n', '\r' => true,
@@ -420,10 +390,8 @@ pub const PtySession = struct {
     /// Reads the terminal until the CLI exits, recording everything it
     /// prints, then reaps it and keeps how it ended.
     ///
-    /// Parameters:
     /// - `self`: the session to read from.
-    ///
-    /// Return: nothing.
+    /// - Returns: nothing.
     fn pumpLoop(self: *Self) void {
         // SAFETY: only the prefix each read fills is used.
         var chunk: [8 * 1024]u8 = undefined;
@@ -449,11 +417,9 @@ pub const PtySession = struct {
 
     /// Records output both raw and painted onto the screen.
     ///
-    /// Parameters:
     /// - `self`: the session recording the output.
     /// - `bytes`: raw terminal output; borrowed.
-    ///
-    /// Return: nothing; propagates lock and allocation failure.
+    /// - Returns: nothing; propagates lock and allocation failure.
     fn append(self: *Self, bytes: []const u8) (std.Io.Cancelable || std.mem.Allocator.Error)!void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
@@ -525,11 +491,9 @@ test "text without line endings is passed through untouched" {
 
 /// The test's wait: `needle` is on the session's screen.
 ///
-/// Parameters:
 /// - `session`: the running session.
 /// - `needle`: the text to wait for.
-///
-/// Return: true once the screen shows it; false after five seconds.
+/// - Returns: true once the screen shows it; false after five seconds.
 fn waitForScreen(session: *mod.PtySession, needle: []const u8) !bool {
     const allocator = std.testing.allocator;
     for (0..100) |_| {
