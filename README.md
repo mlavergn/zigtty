@@ -36,7 +36,7 @@ To use it from another project, add it to `build.zig.zon`:
 
 ```zig
 .zigtty = .{
-    .path = "../../mlavergn/zigtty",
+    .path = "../zigtty",
     .clone = "git@github.com:mlavergn/zigtty.git",
 },
 ```
