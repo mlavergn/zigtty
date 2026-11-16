@@ -3,7 +3,7 @@
     .description = "Pseudo-terminals, raw mode and remote terminals for Zig",
     .version = "1.1.5",
     .fingerprint = 0x18dae0642ef243bc,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
         "build.zig.zon",
@@ -12,8 +12,8 @@
     },
     .dependencies = .{
         .zigbuildx = .{
-            .url = "git+https://github.com/mlavergn/zigbuildx?ref=v5.1.0#57e98c96795f708fc91e69eab2ce8cf6ec350cee",
-            .hash = "zigbuildx-5.1.0-9koPhJcsBAB39QF21x2r6-T1LQi32FrZmnpvzyLkYoxO",
+            .url = "git+https://github.com/mlavergn/zigbuildx?ref=v6.6.0#d1a4ac7497c85fa7cae97b654aa32b1cc72a565c",
+            .hash = "zigbuildx-6.6.0-9koPhGvgBgD_tKJcGnDiCa6chCrGTrHMI1EyfvdBE-2a",
         },
     },
 }
