@@ -139,8 +139,15 @@ pub const VtDecoder = struct {
                     // than being swallowed with it.
                     if (bytes[index] == 0x1b) {
                         self.state = .escape;
-                    } else if (try self.decodeCsiByte(bytes[index], context, emit)) {
-                        self.state = .ground;
+                    } else {
+                        const done = self.decodeCsiByte(bytes[index], context, emit) catch |err| {
+                            // The sequence ended at this byte even though its
+                            // consumer failed, so the next write starts afresh
+                            // rather than as more of it.
+                            self.state = .ground;
+                            return err;
+                        };
+                        if (done) self.state = .ground;
                     }
                     index += 1;
                 },
@@ -640,4 +647,21 @@ test "reset clears a half-consumed sequence" {
     const joined = try recorder.joined();
     defer std.testing.allocator.free(joined);
     try std.testing.expectEqualStrings("text:ok", joined);
+}
+
+test "a consumer that fails on a sequence leaves the decoder ready for the next" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    var refused = TestRecorder.init(failing.allocator());
+    defer refused.deinit();
+    var recorder = TestRecorder.init(std.testing.allocator);
+    defer recorder.deinit();
+
+    var decoder = try mod.VtDecoder.init();
+    defer decoder.deinit();
+    try std.testing.expectError(error.OutOfMemory, decoder.decode("\x1b[6n", &refused, TestRecorder.record));
+    try decoder.decode("1;2Hok", &recorder, TestRecorder.record);
+
+    const joined = try recorder.joined();
+    defer std.testing.allocator.free(joined);
+    try std.testing.expectEqualStrings("text:1;2Hok", joined);
 }

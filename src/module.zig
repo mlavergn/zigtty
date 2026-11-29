@@ -43,16 +43,30 @@ pub const PtySessionOptions = pty.PtySessionOptions;
 /// A program on a Windows pseudo console (ConPTY); `void` elsewhere.
 pub const WindowsPty = pty.WindowsPty;
 
+/// A cell's colour: the default, one of 256 indexed, or 24-bit.
+pub const VtColor = vt.VtColor;
 /// A decoded CSI (Control Sequence Introducer) sequence.
 pub const VtCsi = vt.VtCsi;
+/// The cursor's shape a program asked for.
+pub const VtCursorShape = vt.VtCursorShape;
 /// Incremental decoder for terminal output.
 pub const VtDecoder = vt.VtDecoder;
 /// One decoded item from a terminal byte stream.
 pub const VtEvent = vt.VtEvent;
+/// One line of a screen's history or visible rows.
+pub const VtLine = vt.VtLine;
+/// Which mouse events a program asked to be told of.
+pub const VtMouseTracking = vt.VtMouseTracking;
 /// A decoded OSC (Operating System Command), such as a window-title change.
 pub const VtOsc = vt.VtOsc;
 /// A character grid painted by a terminal byte stream.
 pub const VtScreen = vt.VtScreen;
+/// What a screen is for: capturing output, or a terminal a person uses.
+pub const VtScreenMode = vt.VtScreenMode;
+/// What a screen models beyond the visible characters.
+pub const VtScreenOptions = vt.VtScreenOptions;
+/// A cell's rendition: its colours and SGR attributes.
+pub const VtStyle = vt.VtStyle;
 
 /// What `SerialPort.writeTyped` sends for Return; `void` on Windows.
 pub const SerialLineEnding = serial.SerialLineEnding;

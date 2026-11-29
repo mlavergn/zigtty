@@ -7,7 +7,7 @@
 zigtty collects the terminal code that several Zig projects had each written for themselves. It does six things:
 
 - **Runs a program on a pseudo-terminal** (`Pty`). The program sees a real terminal, so shells, editors and anything that checks `isatty` behave as they would in a terminal window. POSIX uses a forked session leader with the terminal as its controlling one (`PosixPty`); Windows uses ConPTY (`WindowsPty`).
-- **Runs a CLI and keeps what it printed** (`PtySession`, `PtyLogin`). `PtySession` keeps a program's output twice: as raw bytes, in a bounded ring that a reader resumes from an offset (`rawSinceOwned`), for a consumer with its own emulator; and as a screen (`VtScreen`, fed by `VtDecoder`) for one without. It also sends prompts (bracketed paste for multi-line text), keys, resizes, and `terminate`: asked to end, a grace period, then killed, together with whatever it started (SIGTERM and SIGKILL to its session on POSIX; on Windows its console closed, then its job ended). `PtyLogin` runs a CLI's sign-in, keeps its output as plain text (a line redrawn after a carriage return kept as it ends), reads a URL or a code out of it, types a pasted code back (one line, its control bytes dropped), and reports how it ended. Both run on macOS, Linux and Windows (ConPTY).
+- **Runs a CLI and keeps what it printed** (`PtySession`, `PtyLogin`). `PtySession` keeps a program's output twice: as raw bytes, in a bounded ring that a reader resumes from an offset (`rawSinceOwned`), for a consumer with its own emulator; and as a screen (`VtScreen`, fed by `VtDecoder`) for one without. A `VtScreen` made with `initWithOptions(allocator, columns, rows, .{ .mode = .terminal, .scrollback_limit = n })` is a full terminal's screen: colours and attributes per cell, a history, the alternate screen, scroll regions, wide characters, and the replies programs wait for (ziggui's `TerminalView` draws one). It also sends prompts (bracketed paste for multi-line text), keys, resizes, and `terminate`: asked to end, a grace period, then killed, together with whatever it started (SIGTERM and SIGKILL to its session on POSIX; on Windows its console closed, then its job ended). `PtyLogin` runs a CLI's sign-in, keeps its output as plain text (a line redrawn after a carriage return kept as it ends), reads a URL or a code out of it, types a pasted code back (one line, its control bytes dropped), and reports how it ended. Both run on macOS, Linux and Windows (ConPTY).
 - **Puts this terminal in raw mode** (`RawTerminal`). It uses termios on macOS and Linux, and VT input and output in UTF-8 on Windows. There are three modes (`RawMode`): `.full` passes every key through unechoed (Ctrl-C included) and output untouched, `.keys` reads keys one at a time for a line editor (every control key included: Ctrl-S, Ctrl-Q and Ctrl-V too) while `\n` still starts a new line, and `.secret` turns off echo for a password. The size can be read, and `deinit` puts everything back. So do SIGTERM, SIGHUP, SIGINT and SIGQUIT, before they take effect, so a killed program never leaves the terminal raw.
 - **Reads this terminal from a loop** (`LocalTerminal`). Stdin may be a terminal or a pipe: it reads with a timeout either way, reports the size (80x24 when there is none), switches raw modes on demand, and names keys (`readKey`, through `KeyDecoder`: arrows, word motion, Enter, Backspace, Ctrl-C, Ctrl-D).
 - **Drives a terminal that lives elsewhere** (`TtyClient`): a local pseudo-terminal, or a shell on another machine reached over any transport. Keys and size changes go out through a `TtyRemote`, and output comes back through a `TtySink`. `Return ~ .` detaches, as in `ssh` (`TtyEscape`).
@@ -17,7 +17,7 @@ It started as the remote-terminal code of [zigupdater](https://github.com/mlaver
 
 ## Requirements
 
-- Zig 0.17.0
+- Zig 0.17.1
 - macOS (Apple Silicon), Linux (arm64, x86_64), Windows 10 1809 or later (x64, arm64)
 - macOS links libc (`grantpt`, `unlockpt`, `ptsname_r`; it opens `/dev/ptmx` itself). Linux and Windows need no system libraries.
 
@@ -119,7 +119,11 @@ src/
     pty_login.zig       PtyLogin (+ PtyLoginEnd): a CLI's sign-in, as plain text
   vt/                   terminal output: pure parsing, no system calls
     vt_decoder.zig      VtDecoder (+ VtEvent, VtCsi, VtOsc): terminal output to events
-    vt_screen.zig       VtScreen: the grid those events paint
+    vt_screen.zig       VtScreen: the grid those events paint, as a capture or a terminal
+    vt_screen_options.zig  VtScreenOptions, VtScreenMode (vt_screen_mode.zig): what a screen models
+    vt_style.zig        VtStyle, VtColor (vt_color.zig): a cell's colours and attributes
+    vt_line.zig         VtLine: one history or visible line, characters and styles
+    vt_cursor_shape.zig VtCursorShape, VtMouseTracking (vt_mouse_tracking.zig): modes a program sets
   tty/                  this process's own terminal, and driving one elsewhere
     raw_terminal.zig    RawTerminal, RawMode: this terminal in raw mode, signal-safe
     terminal_size.zig   TerminalSize

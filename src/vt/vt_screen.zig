@@ -8,6 +8,8 @@ const mod = @import("module.zig");
 /// cursor, 1 back to the start, 2 the whole thing — so they share this rather
 /// than each reading the number again.
 const EraseExtent = enum {
+    const Self = @This();
+
     /// From the cursor to the end, cursor included.
     toEnd,
     /// From the start to the cursor, cursor included.
@@ -19,13 +21,147 @@ const EraseExtent = enum {
     ///
     /// - `value`: the raw parameter, zero included.
     /// - Returns: the extent; unrecognised values erase forward.
-    fn fromParam(value: u16) EraseExtent {
+    fn fromParam(value: u16) Self {
         return switch (value) {
             1 => .toStart,
             2 => .all,
             else => .toEnd,
         };
     }
+};
+
+/// Which way rows move when a region scrolls.
+const ScrollDirection = enum {
+    const Self = @This();
+
+    /// Rows move up; blank ones enter at the bottom (a line feed at the bottom margin).
+    up,
+    /// Rows move down; blank ones enter at the top (a reverse index at the top margin).
+    down,
+};
+
+/// How many cells a character takes on a screen in `.terminal` mode, as
+/// the programs writing to it count them (`wcwidth`): two for East Asian
+/// wide and fullwidth characters and emoji, none for combining marks and
+/// joiners, one for everything else.
+const CharacterWidth = struct {
+    const Self = @This();
+
+    /// Characters two cells wide, as inclusive ranges in order.
+    const wide = [_][2]u21{
+        .{ 0x1100, 0x115F },   .{ 0x231A, 0x231B },   .{ 0x2329, 0x232A },   .{ 0x23E9, 0x23EC },
+        .{ 0x23F0, 0x23F0 },   .{ 0x23F3, 0x23F3 },   .{ 0x25FD, 0x25FE },   .{ 0x2614, 0x2615 },
+        .{ 0x2648, 0x2653 },   .{ 0x267F, 0x267F },   .{ 0x2693, 0x2693 },   .{ 0x26A1, 0x26A1 },
+        .{ 0x26AA, 0x26AB },   .{ 0x26BD, 0x26BE },   .{ 0x26C4, 0x26C5 },   .{ 0x26CE, 0x26CE },
+        .{ 0x26D4, 0x26D4 },   .{ 0x26EA, 0x26EA },   .{ 0x26F2, 0x26F3 },   .{ 0x26F5, 0x26F5 },
+        .{ 0x26FA, 0x26FA },   .{ 0x26FD, 0x26FD },   .{ 0x2705, 0x2705 },   .{ 0x270A, 0x270B },
+        .{ 0x2728, 0x2728 },   .{ 0x274C, 0x274C },   .{ 0x274E, 0x274E },   .{ 0x2753, 0x2755 },
+        .{ 0x2757, 0x2757 },   .{ 0x2795, 0x2797 },   .{ 0x27B0, 0x27B0 },   .{ 0x27BF, 0x27BF },
+        .{ 0x2B1B, 0x2B1C },   .{ 0x2B50, 0x2B50 },   .{ 0x2B55, 0x2B55 },   .{ 0x2E80, 0x303E },
+        .{ 0x3041, 0x33FF },   .{ 0x3400, 0x4DBF },   .{ 0x4E00, 0x9FFF },   .{ 0xA000, 0xA4CF },
+        .{ 0xA960, 0xA97F },   .{ 0xAC00, 0xD7A3 },   .{ 0xF900, 0xFAFF },   .{ 0xFE10, 0xFE19 },
+        .{ 0xFE30, 0xFE6F },   .{ 0xFF00, 0xFF60 },   .{ 0xFFE0, 0xFFE6 },   .{ 0x16FE0, 0x16FE4 },
+        .{ 0x17000, 0x18AFF }, .{ 0x1B000, 0x1B2FF }, .{ 0x1F004, 0x1F004 }, .{ 0x1F0CF, 0x1F0CF },
+        .{ 0x1F18E, 0x1F18E }, .{ 0x1F191, 0x1F19A }, .{ 0x1F200, 0x1F251 }, .{ 0x1F300, 0x1F64F },
+        .{ 0x1F680, 0x1F6FF }, .{ 0x1F7E0, 0x1F7EB }, .{ 0x1F900, 0x1F9FF }, .{ 0x1FA70, 0x1FAFF },
+        .{ 0x20000, 0x2FFFD }, .{ 0x30000, 0x3FFFD },
+    };
+
+    /// Characters that take no cell of their own, as inclusive ranges in order.
+    const zero = [_][2]u21{
+        .{ 0x0300, 0x036F },   .{ 0x0483, 0x0489 }, .{ 0x0591, 0x05BD }, .{ 0x0610, 0x061A },
+        .{ 0x064B, 0x065F },   .{ 0x200B, 0x200F }, .{ 0x2060, 0x2064 }, .{ 0x20D0, 0x20FF },
+        .{ 0xFE00, 0xFE0F },   .{ 0xFE20, 0xFE2F }, .{ 0xFEFF, 0xFEFF }, .{ 0x1F3FB, 0x1F3FF },
+        .{ 0xE0100, 0xE01EF },
+    };
+
+    /// The cells a character takes.
+    ///
+    /// - `codepoint`: the character.
+    /// - Returns: 0, 1 or 2.
+    fn of(codepoint: u21) u16 {
+        if (codepoint < 0x300) return 1;
+        if (Self.within(&Self.zero, codepoint)) return 0;
+        if (codepoint >= 0x1100 and Self.within(&Self.wide, codepoint)) return 2;
+        return 1;
+    }
+
+    /// Reports whether a character falls in one of a table's ranges.
+    ///
+    /// - `ranges`: inclusive ranges, in order.
+    /// - `codepoint`: the character.
+    /// - Returns: true when one range holds it.
+    fn within(ranges: []const [2]u21, codepoint: u21) bool {
+        var low: usize = 0;
+        var high: usize = ranges.len;
+        while (low < high) {
+            const middle = (low + high) / 2;
+            if (codepoint < ranges[middle][0]) {
+                high = middle;
+            } else if (codepoint > ranges[middle][1]) {
+                low = middle + 1;
+            } else return true;
+        }
+        return false;
+    }
+};
+
+/// A line kept after it scrolled off the top, as long as it was written.
+const HistoryLine = struct {
+    const Self = @This();
+
+    /// The characters, owned by the screen's allocator.
+    cells: []u21,
+    /// Their renditions, as many as `cells`, owned likewise.
+    styles: []mod.VtStyle,
+};
+
+/// A cursor stashed by DECSC (`ESC 7`), SCOSC (`ESC[s`) or mode 1049, with
+/// what DECSC saves alongside it: the pen and the origin and autowrap modes.
+const SavedCursor = struct {
+    const Self = @This();
+
+    /// The row, from 0.
+    row: u16 = 0,
+    /// The column, from 0; may equal the width, as `VtScreen.cursor_column` may.
+    column: u16 = 0,
+    /// The rendition characters were being written with.
+    pen: mod.VtStyle = .{},
+    /// DECOM: whether rows counted from the scroll region's top.
+    origin_mode: bool = false,
+    /// DECAWM: whether a character past the last column wrapped.
+    autowrap: bool = true,
+
+    /// Keeps the cursor on a screen of a new size.
+    ///
+    /// - `self`: the saved cursor.
+    /// - `columns`, `rows`: the screen's new size.
+    fn clamp(self: *Self, columns: u16, rows: u16) void {
+        self.row = @min(self.row, rows - 1);
+        self.column = @min(self.column, columns);
+    }
+};
+
+/// The cursor's row of a screen, for the edits that stay inside it.
+const CursorRow = struct {
+    const Self = @This();
+
+    /// The row's characters.
+    cells: []u21,
+    /// Their renditions, as many as `cells`.
+    styles: []mod.VtStyle,
+    /// The cursor's column; the last one after a deferred wrap.
+    column: usize,
+};
+
+/// One character of a window title as it is kept (`VtScreen.setTitle`).
+const TitleCharacter = struct {
+    const Self = @This();
+
+    /// The title's bytes it was read from.
+    consumed: usize,
+    /// What is kept of them: the character, nothing, or U+FFFD.
+    bytes: []const u8,
 };
 
 /// A character grid painted by a terminal byte stream.
@@ -37,16 +173,21 @@ const EraseExtent = enum {
 /// so a repaint appends instead of replacing and text placed by column arrives
 /// with its spacing gone.
 ///
-/// What it models is the visible screen and nothing else. There is no
-/// scrollback: lines scrolled off the top are gone, because the point is to
-/// answer "what is on screen now". Colour and the other attributes are decoded
-/// and dropped — this is a grid of characters, and a consumer that wants
-/// styling wants a different type.
+/// Every cell keeps its character (`cells`) and the rendition it was
+/// written with (`styles`: colours, bold, italic, underline, inverse, …), and
+/// the screen keeps the modes a program sets (cursor visibility and shape,
+/// application cursor keys, bracketed paste, mouse tracking) and its window
+/// title. Those paint nothing, so a capture's text is the same with or
+/// without them.
 ///
-/// Two behaviours are deliberately not implemented, and a stream that uses them
-/// renders wrongly rather than partially: the alternate screen buffer
-/// (`ESC[?1049h`), and scrolling regions (`ESC[r`). Both change what a scroll
-/// means, and neither appears in the CLI output this was built to read.
+/// `init` gives a capture (`VtScreenMode.capture`): what is on screen now,
+/// for reading a CLI's output. Two behaviours are deliberately not
+/// implemented there, and a stream that uses them renders wrongly rather than
+/// partially: the alternate screen buffer (`ESC[?1049h`), and scrolling
+/// regions (`ESC[r`). `initWithOptions` with `.terminal` gives a screen a
+/// person uses: both of those, origin and autowrap modes, double-width
+/// characters, and replies to the queries programs wait on. Either may keep
+/// a history of the lines scrolled off the top (`scrollback_limit`).
 pub const VtScreen = struct {
     const Self = @This();
 
@@ -61,15 +202,47 @@ pub const VtScreen = struct {
     /// sequence this handles.
     const tab_width: u16 = 8;
 
+    /// The most reply bytes held for a reader that never takes them.
+    const max_reply_bytes: usize = 4096;
+
     /// Refuse a size beyond this on either axis. A resize arrives from outside
     /// the process, and the grid it asks for is allocated.
     pub const max_dimension: u16 = 1000;
 
+    /// The most lines of history a screen keeps, whatever it asks for.
+    pub const max_scrollback: u32 = 100_000;
+
+    /// What the second cell of a double-width character holds (`.terminal`
+    /// only): nothing of its own, the character before it drawn across both.
+    pub const wide_continuation: u21 = 0;
+
+    /// The longest window title kept (OSC 0 and 2), in bytes; a longer one
+    /// is cut at a character boundary.
+    pub const max_title: usize = 256;
+
+    // Grid
+    /// Backs the grids, the history and the replies.
     allocator: std.mem.Allocator,
+    /// What the screen models (`initWithOptions`).
+    options: mod.VtScreenOptions = .{},
     /// Grid of `rows * columns` characters, row-major.
     cells: []u21,
+    /// Each cell's rendition, parallel to `cells`.
+    styles: []mod.VtStyle,
+    /// Visible columns.
     columns: u16,
+    /// Visible rows.
     rows: u16,
+    /// `.terminal` only: the grid not shown, the main screen while the
+    /// alternate one is up and the alternate one otherwise.
+    other_cells: []u21 = &.{},
+    /// The renditions of `other_cells`.
+    other_styles: []mod.VtStyle = &.{},
+    /// Whether the alternate screen is up (`.terminal` only).
+    alternate: bool = false,
+
+    // Cursor and pen
+    /// The cursor's row, from 0.
     cursor_row: u16 = 0,
     /// May equal `columns`, which means the last column has been written and the
     /// next character wraps. A cursor *move* never leaves it there; only writing
@@ -77,42 +250,147 @@ pub const VtScreen = struct {
     /// than immediately — a line that exactly fills the screen must not push the
     /// next one down before anything is written to it.
     cursor_column: u16 = 0,
-    /// Cursor position stashed by `ESC 7`, restored by `ESC 8`.
-    saved_row: u16 = 0,
-    saved_column: u16 = 0,
+    /// The rendition characters are written with now (SGR).
+    pen: mod.VtStyle = .{},
+    /// The cursor and pen `ESC 7` (or mode 1049) stashed on the screen shown,
+    /// restored by `ESC 8`.
+    saved: SavedCursor = .{},
+    /// The same for the screen not shown (`.terminal` only): each screen
+    /// keeps its own, as xterm does, so a program that saves the cursor on
+    /// the alternate screen does not move the shell's when it leaves.
+    other_saved: SavedCursor = .{},
+    /// The main screen's cursor row while the alternate one is up, so a
+    /// resize keeps the main screen's prompt in view.
+    main_cursor_row: u16 = 0,
+    /// The character just written, for REP (`ESC[n b`); null once anything
+    /// else (a control, another sequence) comes between.
+    last_printed: ?u21 = null,
+
+    // Decoding
     /// Bytes of a character the previous run ended in the middle of. A run ends
     /// wherever the reader happened to stop, which is not necessarily on a
     /// character boundary.
     partial: [4]u8 = @splat(0),
+    /// How many of `partial` are held.
     partial_len: u3 = 0,
     /// Incremental decoder; its state carries across writes.
     decoder: mod.VtDecoder = .{},
 
-    /// Creates a blank screen of the given size.
+    // Modes
+    /// The scroll region's top row (`ESC[r`; `.terminal` only, else 0).
+    scroll_top: u16 = 0,
+    /// The scroll region's bottom row, inclusive (`.terminal` only, else the last row).
+    scroll_bottom: u16 = 0,
+    /// DECOM (mode 6): cursor rows count from the scroll region's top.
+    origin_mode: bool = false,
+    /// DECAWM (mode 7): a character past the last column wraps (`.terminal`
+    /// only; a capture always wraps).
+    autowrap: bool = true,
+    /// DECCKM (mode 1): the arrow keys send `ESC O A` rather than `ESC [ A`.
+    application_cursor: bool = false,
+    /// DECKPAM (`ESC =`): the keypad sends application sequences.
+    application_keypad: bool = false,
+    /// DECTCEM (mode 25): whether the cursor is drawn.
+    cursor_visible: bool = true,
+    /// DECSCUSR (`ESC[n q`): the cursor's shape.
+    cursor_shape: mod.VtCursorShape = .block,
+    /// Mode 2004: pasted text is to be wrapped in `ESC[200~` … `ESC[201~`.
+    bracketed_paste: bool = false,
+    /// Modes 9, 1000, 1002, 1003: which mouse events the program wants.
+    mouse_tracking: mod.VtMouseTracking = .off,
+    /// Mode 1006: mouse events are reported as `ESC[<b;x;yM` rather than in bytes.
+    mouse_sgr: bool = false,
+    /// Mode 1004: focus changes are reported (`ESC[I`, `ESC[O`).
+    focus_reporting: bool = false,
+
+    // Title and bell
+    /// The window title's bytes (OSC 0 and 2), `title_length` of them.
+    title_bytes: [max_title]u8 = @splat(0),
+    /// How many of `title_bytes` hold the title.
+    title_length: usize = 0,
+    /// How many bells (BEL) have rung.
+    bell_count: u32 = 0,
+
+    // Replies
+    /// Replies to the program's queries (`.terminal` only), oldest first,
+    /// until `clearReplies`.
+    reply_bytes: std.ArrayList(u8) = .empty,
+    /// The foreground a colour query (OSC 10) is answered with.
+    reply_foreground: [3]u8 = .{ 0xe5, 0xe5, 0xe5 },
+    /// The background a colour query (OSC 11) is answered with.
+    reply_background: [3]u8 = .{ 0x1e, 0x1e, 0x1e },
+
+    // History
+    /// The history ring, `scrollback_limit` slots.
+    history: []HistoryLine = &.{},
+    /// The ring slot of the oldest kept line.
+    history_start: usize = 0,
+    /// How many lines the history holds.
+    history_count: usize = 0,
+    /// How many lines have left the front of the history (pushed out when
+    /// it was full, or cleared): `history_dropped + index` numbers a line
+    /// (`line(index)`) the same way however many go after it, so a reader can
+    /// keep hold of one (a selection) while output scrolls.
+    history_dropped: u64 = 0,
+
+    /// Creates a blank screen of the given size, for capturing output (`VtScreenMode.capture`).
     ///
     /// - `allocator`: backs the grid; must outlive the screen.
     /// - `columns`: visible columns; clamped to `1..max_dimension`.
     /// - `rows`: visible rows; clamped to `1..max_dimension`.
     /// - Returns: a blank screen; `error.OutOfMemory`.
     pub fn init(allocator: std.mem.Allocator, columns: u16, rows: u16) std.mem.Allocator.Error!Self {
+        return Self.initWithOptions(allocator, columns, rows, .{});
+    }
+
+    /// Creates a blank screen of the given size that models what `options` asks for.
+    ///
+    /// - `allocator`: backs the grids, the history and the replies; must outlive the screen.
+    /// - `columns`: visible columns; clamped to `1..max_dimension`.
+    /// - `rows`: visible rows; clamped to `1..max_dimension`.
+    /// - `options`: the mode and the history kept.
+    /// - Returns: a blank screen; `error.OutOfMemory`.
+    pub fn initWithOptions(allocator: std.mem.Allocator, columns: u16, rows: u16, options: mod.VtScreenOptions) std.mem.Allocator.Error!Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         const width = std.math.clamp(columns, 1, max_dimension);
         const height = std.math.clamp(rows, 1, max_dimension);
+        const limit = @min(options.scrollback_limit, max_scrollback);
+        // A capture has no alternate screen.
+        const other_columns: u16 = if (options.mode == .terminal) width else 0;
 
-        const cells = allocator.alloc(u21, @as(usize, width) * height) catch return error.OutOfMemory;
-        @memset(cells, blank);
-
-        const self = Self{ .allocator = allocator, .cells = cells, .columns = width, .rows = height };
+        // Built empty, then filled: `deinit` frees whatever was allocated
+        // before a later allocation fails.
+        var self = Self{
+            .allocator = allocator,
+            .cells = &.{},
+            .styles = &.{},
+            .columns = width,
+            .rows = height,
+            .options = .{ .mode = options.mode, .scrollback_limit = limit },
+            .scroll_bottom = height - 1,
+        };
+        errdefer self.deinit();
+        self.cells = try self.blankGrid(width, height);
+        self.styles = try self.blankStyles(width, height);
+        self.other_cells = try self.blankGrid(other_columns, height);
+        self.other_styles = try self.blankStyles(other_columns, height);
+        self.history = try self.allocator.alloc(HistoryLine, limit);
         return self;
     }
 
-    /// Releases the grid.
+    /// Releases the grids, the history and the replies.
     ///
     /// - `self`: the screen to tear down.
     /// - Returns: nothing.
     pub fn deinit(self: *Self) void {
+        self.clearHistory();
+        self.allocator.free(self.history);
+        self.reply_bytes.deinit(self.allocator);
         self.decoder.deinit();
+        self.allocator.free(self.other_styles);
+        self.allocator.free(self.other_cells);
+        self.allocator.free(self.styles);
         self.allocator.free(self.cells);
     }
 
@@ -120,12 +398,16 @@ pub const VtScreen = struct {
     ///
     /// - `self`: the screen to paint on.
     /// - `bytes`: raw terminal output; may split a sequence or character.
-    /// - Returns: nothing; never fails today (the decoder's callback cannot).
+    /// - Returns: nothing; the error union is the decoder's callback type, and
+    ///   nothing in it fails (a reply that cannot be queued is dropped).
     pub fn write(self: *Self, bytes: []const u8) std.mem.Allocator.Error!void {
         try self.decoder.decode(bytes, self, apply);
     }
 
     /// Changes the screen's size, keeping the top-left content that still fits.
+    /// A terminal keeps each screen's cursor row instead when it gets
+    /// shorter: the rows above it that no longer fit go up, the main
+    /// screen's into the history, even while the alternate one is shown.
     ///
     /// - `self`: the screen to resize.
     /// - `columns`: new column count; clamped as in `init`.
@@ -137,25 +419,65 @@ pub const VtScreen = struct {
         const width = std.math.clamp(columns, 1, max_dimension);
         const height = std.math.clamp(rows, 1, max_dimension);
         if (width == self.columns and height == self.rows) return;
+        const terminal = self.isTerminal();
+        const other_columns: u16 = if (terminal) width else 0;
 
         // The top-left is kept because the program redraws after a resize
         // anyway; holding the old content only avoids a flash of blank screen.
-        const cells = self.blankGrid(width, height) catch return error.OutOfMemory;
+        const cells = try self.blankGrid(width, height);
         errdefer self.allocator.free(cells);
+        const styles = try self.blankStyles(width, height);
+        errdefer self.allocator.free(styles);
+        const other_cells = try self.blankGrid(other_columns, height);
+        errdefer self.allocator.free(other_cells);
+        const other_styles = try self.blankStyles(other_columns, height);
+
+        // A terminal's prompt stays in view: the rows above it go up first.
+        // Under a full-screen program the prompt is on the main screen, so
+        // that one scrolls by its own cursor, into the history.
+        if (terminal) {
+            if (self.alternate) {
+                self.swapScreens();
+                self.alternate = false;
+                self.main_cursor_row -= self.scrollIntoView(self.main_cursor_row, height);
+                self.swapScreens();
+                self.alternate = true;
+            }
+            self.cursor_row -= self.scrollIntoView(self.cursor_row, height);
+        }
 
         const kept_rows = @min(self.rows, height);
         const kept_columns = @min(self.columns, width);
         for (0..kept_rows) |row| {
-            const source = self.cells[row * self.columns ..][0..kept_columns];
-            @memcpy(cells[row * width ..][0..kept_columns], source);
+            const from = row * self.columns;
+            // A double-width character the new right edge cuts goes whole.
+            unsplitWide(self.cells[from..][0..self.columns], self.styles[from..][0..self.columns], kept_columns, .{});
+            @memcpy(cells[row * width ..][0..kept_columns], self.cells[from..][0..kept_columns]);
+            @memcpy(styles[row * width ..][0..kept_columns], self.styles[from..][0..kept_columns]);
+            if (terminal) {
+                unsplitWide(self.other_cells[from..][0..self.columns], self.other_styles[from..][0..self.columns], kept_columns, .{});
+                @memcpy(other_cells[row * width ..][0..kept_columns], self.other_cells[from..][0..kept_columns]);
+                @memcpy(other_styles[row * width ..][0..kept_columns], self.other_styles[from..][0..kept_columns]);
+            }
         }
 
+        self.allocator.free(self.other_styles);
+        self.allocator.free(self.other_cells);
+        self.allocator.free(self.styles);
         self.allocator.free(self.cells);
         self.cells = cells;
+        self.styles = styles;
+        self.other_cells = other_cells;
+        self.other_styles = other_styles;
         self.columns = width;
         self.rows = height;
         self.cursor_row = @min(self.cursor_row, height - 1);
         self.cursor_column = @min(self.cursor_column, width);
+        self.main_cursor_row = @min(self.main_cursor_row, height - 1);
+        self.saved.clamp(width, height);
+        self.other_saved.clamp(width, height);
+        self.scroll_top = 0;
+        self.scroll_bottom = height - 1;
         log.debug("screen resized to {d}x{d}", .{ width, height });
     }
 
@@ -176,8 +498,93 @@ pub const VtScreen = struct {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         @memset(self.cells, blank);
+        @memset(self.styles, .{});
         self.cursor_row = 0;
         self.cursor_column = 0;
+    }
+
+    /// How many lines the history holds, oldest first before the visible rows.
+    ///
+    /// - `self`: the screen.
+    /// - Returns: the count; 0 without a `scrollback_limit`.
+    pub fn historyCount(self: *const Self) usize {
+        return self.history_count;
+    }
+
+    /// How many lines `line` reaches: the history, then the visible rows.
+    ///
+    /// - `self`: the screen.
+    /// - Returns: `historyCount() + rows`.
+    pub fn lineCount(self: *const Self) usize {
+        return self.history_count + self.rows;
+    }
+
+    /// One line of the history or the screen: indices below `historyCount`
+    /// are history lines, oldest first; the rest are visible rows, top first.
+    ///
+    /// - `self`: the screen.
+    /// - `index`: the line, from 0; past the last row reads the last row.
+    /// - Returns: the line, borrowed until the screen is next written, resized or freed.
+    pub fn line(self: *const Self, index: usize) mod.VtLine {
+        if (index < self.history_count) {
+            const kept = self.history[(self.history_start + index) % self.history.len];
+            return .{ .cells = kept.cells, .styles = kept.styles };
+        }
+        const row = @min(index - self.history_count, self.rows - 1);
+        return .{
+            .cells = self.cells[row * @as(usize, self.columns) ..][0..self.columns],
+            .styles = self.styles[row * @as(usize, self.columns) ..][0..self.columns],
+        };
+    }
+
+    /// Forgets every history line (as `ESC[3J` asks).
+    ///
+    /// - `self`: the screen.
+    pub fn clearHistory(self: *Self) void {
+        for (0..self.history_count) |index| {
+            const kept = self.history[(self.history_start + index) % self.history.len];
+            self.allocator.free(kept.styles);
+            self.allocator.free(kept.cells);
+        }
+        self.history_dropped += self.history_count;
+        self.history_start = 0;
+        self.history_count = 0;
+    }
+
+    /// The window title the program last set (OSC 0 or 2).
+    ///
+    /// - `self`: the screen.
+    /// - Returns: the title, empty when none was set; borrowed like `line`.
+    pub fn title(self: *const Self) []const u8 {
+        return self.title_bytes[0..self.title_length];
+    }
+
+    /// The replies queued for the program (`.terminal` only): the answers to
+    /// its cursor-position, status, device-attribute and colour queries, to
+    /// be written to its input as they are.
+    ///
+    /// - `self`: the screen.
+    /// - Returns: the bytes, oldest first; borrowed until `clearReplies` or the next write.
+    pub fn pendingReplies(self: *const Self) []const u8 {
+        return self.reply_bytes.items;
+    }
+
+    /// Drops the queued replies, once they are written.
+    ///
+    /// - `self`: the screen.
+    pub fn clearReplies(self: *Self) void {
+        self.reply_bytes.clearRetainingCapacity();
+    }
+
+    /// Sets the colours a colour query (OSC 10, 11, 12) is answered with:
+    /// the ones the screen is drawn in.
+    ///
+    /// - `self`: the screen.
+    /// - `foreground`: the default text colour, red, green and blue.
+    /// - `background`: the default background.
+    pub fn setReplyColors(self: *Self, foreground: [3]u8, background: [3]u8) void {
+        self.reply_foreground = foreground;
+        self.reply_background = background;
     }
 
     /// Renders the visible screen as text; `renderOwned` maps its failures.
@@ -194,10 +601,10 @@ pub const VtScreen = struct {
         var pending_newlines: usize = 0;
 
         for (0..self.rows) |row| {
-            const line = self.cells[row * self.columns ..][0..self.columns];
+            const row_cells = self.cells[row * self.columns ..][0..self.columns];
             // Trailing blanks go: the grid is blank-padded by construction, and
             // rendering the padding would make every line terminal-wide.
-            const end = trimmedLength(line);
+            const end = trimmedLength(row_cells);
             if (end == 0) {
                 // Held back rather than written, so a blank row between two
                 // written ones survives but a run of them at the foot does not.
@@ -208,7 +615,9 @@ pub const VtScreen = struct {
             for (0..pending_newlines) |_| try out.writer.writeByte('\n');
             pending_newlines = 1;
 
-            for (line[0..end]) |codepoint| {
+            for (row_cells[0..end]) |codepoint| {
+                // A double-width character's second cell is drawn by its first.
+                if (codepoint == wide_continuation) continue;
                 const length = std.unicode.utf8Encode(codepoint, &encoded) catch {
                     try out.writer.writeByte('?');
                     continue;
@@ -232,22 +641,59 @@ pub const VtScreen = struct {
         return cells;
     }
 
+    /// Allocates a grid of default renditions.
+    ///
+    /// - `self`: the screen whose allocator owns the grid.
+    /// - `columns`: column count.
+    /// - `rows`: row count.
+    /// - Returns: the grid, owned by `self.allocator`; propagates allocation failure.
+    fn blankStyles(self: *const Self, columns: u16, rows: u16) std.mem.Allocator.Error![]mod.VtStyle {
+        const styles = try self.allocator.alloc(mod.VtStyle, @as(usize, columns) * rows);
+        @memset(styles, .{});
+        return styles;
+    }
+
     /// Measures a row up to its last non-blank cell.
     ///
-    /// - `line`: the row's cells.
+    /// - `row_cells`: the row's cells.
     /// - Returns: the length without trailing blanks; zero for a blank row.
-    fn trimmedLength(line: []const u21) usize {
-        var end = line.len;
-        while (end > 0 and line[end - 1] == blank) end -= 1;
+    fn trimmedLength(row_cells: []const u21) usize {
+        var end = row_cells.len;
+        while (end > 0 and row_cells[end - 1] == blank) end -= 1;
         return end;
+    }
+
+    /// Whether the screen is a terminal rather than a capture.
+    ///
+    /// - `self`: the screen.
+    /// - Returns: true for `.terminal`.
+    fn isTerminal(self: *const Self) bool {
+        return self.options.mode == .terminal;
+    }
+
+    /// The rendition an erase leaves: the pen's background, nothing else (as xterm erases).
+    ///
+    /// - `self`: the screen.
+    /// - Returns: the rendition.
+    fn eraseStyle(self: *const Self) mod.VtStyle {
+        return .{ .background = self.pen.background };
     }
 
     /// Applies one decoded event to the screen; the decoder's `emit` callback.
     ///
     /// - `self`: the screen to paint on.
     /// - `event`: the decoded event.
-    /// - Returns: nothing; never fails, the error union is the callback's.
+    /// - Returns: nothing; the decoder's callback type allows an error, and
+    ///   none arises.
     fn apply(self: *Self, event: mod.VtEvent) std.mem.Allocator.Error!void {
+        // REP repeats only the character printed right before it (ECMA-48);
+        // anything else in between forgets it.
+        const keeps_last = switch (event) {
+            .text => true,
+            .csi => |csi| csi.final == 'b' and csi.private == null and csi.intermediate == null,
+            else => false,
+        };
+        if (!keeps_last) self.last_printed = null;
         switch (event) {
             .text => |text| self.putText(text),
             .lineFeed => self.lineFeed(),
@@ -261,8 +707,8 @@ pub const VtScreen = struct {
             .tab => self.tab(),
             .csi => |csi| self.applyCsi(csi),
             .escape => |final| self.applyEscape(final),
-            // A bell is audible, and a window title is not on the screen.
-            .bell, .osc => {},
+            .bell => self.bell_count +%= 1,
+            .osc => |osc| self.applyOsc(osc),
         }
     }
 
@@ -337,26 +783,73 @@ pub const VtScreen = struct {
         return byte & 0xc0 == 0x80;
     }
 
-    /// Writes one character at the cursor and advances it.
+    /// Writes one character at the cursor, in the pen's rendition, and advances it.
     ///
     /// - `self`: the screen to write on.
     /// - `codepoint`: the character to write.
     /// - Returns: nothing.
     fn putCodepoint(self: *Self, codepoint: u21) void {
-        // Every character takes one column: wrong for double-width ranges, right
-        // for the Latin text, box drawing and symbols a CLI actually emits.
+        // A capture gives every character one column: wrong for double-width
+        // ranges, right for the Latin text, box drawing and symbols a CLI
+        // actually emits. A terminal counts as the program does.
+        const terminal = self.isTerminal();
+        var width: u16 = if (terminal) CharacterWidth.of(codepoint) else 1;
+        // A combining mark or joiner has no cell of its own.
+        if (width == 0) return;
+        if (width > self.columns) width = 1;
 
-        // The deferred wrap from the last character written to the final column.
-        if (self.cursor_column >= self.columns) {
-            self.cursor_column = 0;
-            self.lineFeed();
+        // The deferred wrap from the last character written to the final
+        // column, or a double-width character with one column left.
+        if (self.cursor_column + width > self.columns) {
+            if (!terminal or self.autowrap) {
+                // The column a double-width character could not fit in stays blank.
+                if (width == 2 and self.cursor_column < self.columns) {
+                    const row = self.cursorRow();
+                    unsplitWide(row.cells, row.styles, row.column, self.eraseStyle());
+                    row.cells[row.column] = blank;
+                }
+                self.cursor_column = 0;
+                self.lineFeed();
+            } else {
+                self.cursor_column = self.columns - width;
+            }
         }
 
-        self.cells[@as(usize, self.cursor_row) * self.columns + self.cursor_column] = codepoint;
-        self.cursor_column += 1;
+        const index = @as(usize, self.cursor_row) * self.columns + self.cursor_column;
+        if (terminal) {
+            const row = self.cursorRow();
+            unsplitWide(row.cells, row.styles, row.column, self.eraseStyle());
+            unsplitWide(row.cells, row.styles, row.column + width, self.eraseStyle());
+        }
+        self.cells[index] = codepoint;
+        self.styles[index] = self.pen;
+        if (width == 2) {
+            self.cells[index + 1] = wide_continuation;
+            self.styles[index + 1] = self.pen;
+        }
+        self.cursor_column += width;
+        self.last_printed = codepoint;
     }
 
-    /// Moves the cursor down one row, scrolling at the bottom.
+    /// Blanks both halves of a double-width character that straddles a
+    /// boundary in a row, before an edit parts the cells either side of it (a
+    /// write, an erase, an insert or delete, a resize's new right edge): half
+    /// of one would draw as a whole one over its neighbour, or as a gap.
+    ///
+    /// - `row_cells`: the row's characters.
+    /// - `row_styles`: their renditions.
+    /// - `boundary`: the column the edit starts or stops at; the row's ends never split one.
+    /// - `fill`: the rendition the blanked halves take.
+    fn unsplitWide(row_cells: []u21, row_styles: []mod.VtStyle, boundary: usize, fill: mod.VtStyle) void {
+        if (boundary == 0 or boundary >= row_cells.len) return;
+        if (row_cells[boundary] != wide_continuation) return;
+        row_cells[boundary - 1] = blank;
+        row_cells[boundary] = blank;
+        row_styles[boundary - 1] = fill;
+        row_styles[boundary] = fill;
+    }
+
+    /// Moves the cursor down one row, scrolling the region at its bottom margin.
     ///
     /// - `self`: the screen to move on.
     /// - Returns: nothing.
@@ -364,11 +857,23 @@ pub const VtScreen = struct {
         // The column is left alone: a pseudoterminal turns `\n` into `\r\n`, so
         // the return arrives as its own event and homing here would do it twice.
         self.leaveWrap();
-        if (self.cursor_row + 1 < self.rows) {
-            self.cursor_row += 1;
+        if (self.cursor_row == self.scroll_bottom) {
+            self.scrollRows(self.scroll_top, self.scroll_bottom, 1, .up, true);
             return;
         }
-        self.scrollUp(1);
+        if (self.cursor_row + 1 < self.rows) self.cursor_row += 1;
+    }
+
+    /// Moves the cursor up one row, scrolling the region at its top margin (RI).
+    ///
+    /// - `self`: the screen to move on.
+    fn reverseIndex(self: *Self) void {
+        self.leaveWrap();
+        if (self.cursor_row == self.scroll_top) {
+            self.scrollRows(self.scroll_top, self.scroll_bottom, 1, .down, false);
+            return;
+        }
+        if (self.cursor_row > 0) self.cursor_row -= 1;
     }
 
     /// Ends a deferred wrap: the cursor moves from the final column, where
@@ -389,36 +894,100 @@ pub const VtScreen = struct {
         self.cursor_column = @min(next, self.columns - 1);
     }
 
-    /// Moves every row up, blanking the rows that enter at the bottom.
+    /// Scrolls rows `top` through `bottom` by `count`, blanking the rows that
+    /// enter. With `keep_history`, rows that leave the top of the whole main
+    /// screen go to the history.
     ///
     /// - `self`: the screen to scroll.
-    /// - `count`: rows to scroll by; at or beyond the height clears the screen.
-    /// - Returns: nothing.
-    fn scrollUp(self: *const Self, count: u16) void {
-        if (count >= self.rows) {
-            @memset(self.cells, blank);
+    /// - `top`: the region's first row.
+    /// - `bottom`: its last row, inclusive.
+    /// - `count`: rows to scroll by; at or beyond the region's height blanks it.
+    /// - `direction`: which way the rows move.
+    /// - `keep_history`: whether rows scrolled off the screen's top are kept (a scroll, not a deletion).
+    fn scrollRows(self: *Self, top: u16, bottom: u16, count: u16, direction: ScrollDirection, keep_history: bool) void {
+        if (bottom < top or count == 0) return;
+        const height = bottom - top + 1;
+        const columns: usize = self.columns;
+        const region_cells = self.cells[@as(usize, top) * columns .. (@as(usize, bottom) + 1) * columns];
+        const region_styles = self.styles[@as(usize, top) * columns .. (@as(usize, bottom) + 1) * columns];
+        const fill = self.eraseStyle();
+
+        if (keep_history and direction == .up and top == 0 and bottom + 1 == self.rows and !self.alternate) {
+            for (0..@min(count, height)) |row| self.keepLine(row);
+        }
+        if (count >= height) {
+            @memset(region_cells, blank);
+            @memset(region_styles, fill);
             return;
         }
 
-        const moved = @as(usize, self.rows - count) * self.columns;
-        std.mem.copyForwards(u21, self.cells[0..moved], self.cells[@as(usize, count) * self.columns ..]);
-        @memset(self.cells[moved..], blank);
+        const moved = @as(usize, height - count) * columns;
+        const shift = @as(usize, count) * columns;
+        switch (direction) {
+            .up => {
+                std.mem.copyForwards(u21, region_cells[0..moved], region_cells[shift..]);
+                std.mem.copyForwards(mod.VtStyle, region_styles[0..moved], region_styles[shift..]);
+                @memset(region_cells[moved..], blank);
+                @memset(region_styles[moved..], fill);
+            },
+            .down => {
+                std.mem.copyBackwards(u21, region_cells[shift..], region_cells[0..moved]);
+                std.mem.copyBackwards(mod.VtStyle, region_styles[shift..], region_styles[0..moved]);
+                @memset(region_cells[0..shift], blank);
+                @memset(region_styles[0..shift], fill);
+            },
+        }
     }
 
-    /// Moves every row down, blanking the rows that enter at the top.
+    /// Scrolls the shown grid up until `row` fits in `height` rows, its saved
+    /// cursor moving with it: a terminal getting shorter.
     ///
-    /// - `self`: the screen to scroll.
-    /// - `count`: rows to scroll by; at or beyond the height clears the screen.
-    /// - Returns: nothing.
-    fn scrollDown(self: *const Self, count: u16) void {
-        if (count >= self.rows) {
-            @memset(self.cells, blank);
+    /// - `self`: the screen.
+    /// - `row`: the row to keep in view.
+    /// - `height`: the rows there will be.
+    /// - Returns: how many rows it scrolled by.
+    fn scrollIntoView(self: *Self, row: u16, height: u16) u16 {
+        if (row < height) return 0;
+        const overflow = row + 1 - height;
+        self.scrollRows(0, self.rows - 1, overflow, .up, true);
+        self.saved.row -|= overflow;
+        return overflow;
+    }
+
+    /// Copies a visible row into the history, its trailing blanks dropped,
+    /// pushing out the oldest line when the history is full. A line that
+    /// cannot be allocated is lost, and logged.
+    ///
+    /// - `self`: the screen.
+    /// - `row`: the row to keep.
+    fn keepLine(self: *Self, row: usize) void {
+        if (self.history.len == 0) return;
+        const row_cells = self.cells[row * self.columns ..][0..self.columns];
+        const row_styles = self.styles[row * self.columns ..][0..self.columns];
+        var end: usize = row_cells.len;
+        while (end > 0 and row_cells[end - 1] == blank and row_styles[end - 1].eql(.{})) end -= 1;
+
+        const cells = self.allocator.dupe(u21, row_cells[0..end]) catch |err| {
+            log.warn("history line dropped: {s}", .{@errorName(err)});
+            return;
+        };
+        const styles = self.allocator.dupe(mod.VtStyle, row_styles[0..end]) catch |err| {
+            self.allocator.free(cells);
+            log.warn("history line dropped: {s}", .{@errorName(err)});
+            return;
+        };
+        const kept: HistoryLine = .{ .cells = cells, .styles = styles };
+        if (self.history_count == self.history.len) {
+            const oldest = self.history[self.history_start];
+            self.allocator.free(oldest.styles);
+            self.allocator.free(oldest.cells);
+            self.history[self.history_start] = kept;
+            self.history_start = (self.history_start + 1) % self.history.len;
+            self.history_dropped += 1;
             return;
         }
-
-        const moved = @as(usize, self.rows - count) * self.columns;
-        std.mem.copyBackwards(u21, self.cells[@as(usize, count) * self.columns ..], self.cells[0..moved]);
-        @memset(self.cells[0 .. @as(usize, count) * self.columns], blank);
+        self.history[(self.history_start + self.history_count) % self.history.len] = kept;
+        self.history_count += 1;
     }
 
     /// Applies a two-byte escape sequence.
@@ -429,25 +998,141 @@ pub const VtScreen = struct {
     fn applyEscape(self: *Self, final: u8) void {
         switch (final) {
             // RIS: reset to initial state.
-            'c' => self.clear(),
+            'c' => self.reset(),
             // DECSC / DECRC: save and restore the cursor.
-            '7' => {
-                self.saved_row = self.cursor_row;
-                self.saved_column = self.cursor_column;
-            },
-            '8' => {
-                self.cursor_row = @min(self.saved_row, self.rows - 1);
-                self.cursor_column = @min(self.saved_column, self.columns);
-            },
+            '7' => self.saveCursor(),
+            '8' => self.restoreCursor(),
             // IND: down one row, scrolling at the bottom.
             'D' => self.lineFeed(),
             // RI: up one row, scrolling at the top.
-            'M' => {
-                self.leaveWrap();
-                if (self.cursor_row > 0) self.cursor_row -= 1 else self.scrollDown(1);
+            'M' => self.reverseIndex(),
+            // NEL: the next line's start.
+            'E' => if (self.isTerminal()) {
+                self.cursor_column = 0;
+                self.lineFeed();
+            },
+            // DECKPAM / DECKPNM: the keypad's application mode.
+            '=' => self.application_keypad = true,
+            '>' => self.application_keypad = false,
+            else => {},
+        }
+    }
+
+    /// Saves the cursor, the pen and the origin and autowrap modes (DECSC).
+    ///
+    /// - `self`: the screen.
+    fn saveCursor(self: *Self) void {
+        self.saved = .{
+            .row = self.cursor_row,
+            .column = self.cursor_column,
+            .pen = self.pen,
+            .origin_mode = self.origin_mode,
+            .autowrap = self.autowrap,
+        };
+    }
+
+    /// Restores what DECSC saved (DECRC): the cursor, the pen and the origin
+    /// and autowrap modes.
+    ///
+    /// - `self`: the screen.
+    fn restoreCursor(self: *Self) void {
+        self.cursor_row = @min(self.saved.row, self.rows - 1);
+        self.cursor_column = @min(self.saved.column, self.columns);
+        self.pen = self.saved.pen;
+        self.origin_mode = self.saved.origin_mode;
+        self.autowrap = self.saved.autowrap;
+    }
+
+    /// Puts the screen back as it started (RIS), in either mode: the main
+    /// screen, blank, the default pen, the saved cursors, the modes and the
+    /// scroll region. The history and title stay.
+    ///
+    /// - `self`: the screen.
+    fn reset(self: *Self) void {
+        self.leaveAlternate(false);
+        self.pen = .{};
+        self.clear();
+        self.saved = .{};
+        self.other_saved = .{};
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.origin_mode = false;
+        self.autowrap = true;
+        self.application_cursor = false;
+        self.application_keypad = false;
+        self.cursor_visible = true;
+        self.cursor_shape = .block;
+        self.bracketed_paste = false;
+        self.mouse_tracking = .off;
+        self.mouse_sgr = false;
+        self.focus_reporting = false;
+    }
+
+    /// Applies an OSC: the window title, and on a terminal the colour queries.
+    ///
+    /// - `self`: the screen.
+    /// - `osc`: the command.
+    fn applyOsc(self: *Self, osc: mod.VtOsc) void {
+        const command = osc.command orelse return;
+        switch (command) {
+            0, 2 => self.setTitle(osc.payload),
+            10, 11, 12 => if (self.isTerminal() and std.mem.eql(u8, osc.payload, "?")) {
+                const color = if (command == 11) self.reply_background else self.reply_foreground;
+                // Each channel twice: `rgb:` takes 16-bit components.
+                self.reply("\x1b]{d};rgb:{x:0>2}{x:0>2}/{x:0>2}{x:0>2}/{x:0>2}{x:0>2}\x1b\\", .{ command, color[0], color[0], color[1], color[1], color[2], color[2] });
             },
             else => {},
         }
+    }
+
+    /// Keeps a window title, safe to show as one: valid UTF-8 without
+    /// control characters, cut to `max_title` bytes at a character boundary.
+    ///
+    /// - `self`: the screen.
+    /// - `text`: the title.
+    fn setTitle(self: *Self, text: []const u8) void {
+        var length: usize = 0;
+        var index: usize = 0;
+        while (index < text.len) {
+            const character = titleCharacter(text[index..]);
+            index += character.consumed;
+            if (length + character.bytes.len > max_title) break;
+            @memcpy(self.title_bytes[length..][0..character.bytes.len], character.bytes);
+            length += character.bytes.len;
+        }
+        self.title_length = length;
+    }
+
+    /// Reads the next character of a title, as it is to be kept.
+    ///
+    /// - `text`: the rest of the title; not empty.
+    /// - Returns: the bytes it consumed, and what is kept of them: the
+    ///   character, nothing for a control (C0, DEL, C1), or U+FFFD for a
+    ///   byte that does not start a valid UTF-8 character.
+    fn titleCharacter(text: []const u8) TitleCharacter {
+        const invalid: TitleCharacter = .{ .consumed = 1, .bytes = "\u{fffd}" };
+        const size = std.unicode.utf8ByteSequenceLength(text[0]) catch return invalid;
+        if (size > text.len) return invalid;
+        const codepoint = std.unicode.utf8Decode(text[0..size]) catch return invalid;
+        const control = codepoint < 0x20 or (codepoint >= 0x7f and codepoint < 0xa0);
+        return .{ .consumed = size, .bytes = if (control) "" else text[0..size] };
+    }
+
+    /// Queues a reply for the program (`pendingReplies`). It is dropped once
+    /// `max_reply_bytes` wait unread, or when it cannot be allocated (logged):
+    /// a lost reply costs the program one answer, never the rest of the stream.
+    ///
+    /// - `self`: the screen.
+    /// - `format`: the reply's format.
+    /// - `args`: its arguments.
+    fn reply(self: *Self, comptime format: []const u8, args: anytype) void {
+        if (self.reply_bytes.items.len >= max_reply_bytes) return;
+        const start = self.reply_bytes.items.len;
+        self.reply_bytes.print(self.allocator, format, args) catch |err| {
+            // Never half a reply: the program would read the rest as keys.
+            self.reply_bytes.shrinkRetainingCapacity(start);
+            log.warn("reply dropped: {s}", .{@errorName(err)});
+        };
     }
 
     /// Applies a CSI sequence.
@@ -456,24 +1141,44 @@ pub const VtScreen = struct {
     /// - `csi`: the decoded sequence.
     /// - Returns: nothing; unrecognised sequences are ignored.
     fn applyCsi(self: *Self, csi: mod.VtCsi) void {
-        // Private sequences set modes — cursor visibility, bracketed paste, the
-        // alternate screen — and none of them paints. A sequence with an
-        // intermediate byte is another operation than the same final byte
-        // without one (`CSI Ps SP @` shifts the screen left, `CSI Ps SP q`
-        // sets the cursor's shape), and none of those is modelled here.
-        if (csi.private != null or csi.intermediate != null) return;
+        // A sequence with an intermediate byte is another operation than the
+        // same final byte without one (`CSI Ps SP @` shifts the screen left);
+        // of those only the cursor's shape (`CSI Ps SP q`) is kept.
+        if (csi.intermediate) |intermediate| {
+            if (intermediate == ' ' and csi.final == 'q' and csi.private == null) self.cursor_shape = mod.VtCursorShape.fromParam(csi.rawParam(0, 0));
+            return;
+        }
+        // Private sequences set modes — cursor visibility, bracketed paste,
+        // the alternate screen — or query the terminal.
+        if (csi.private) |private| {
+            switch (private) {
+                '?' => switch (csi.final) {
+                    'h' => for (csi.params) |mode| self.setPrivateMode(mode, true),
+                    'l' => for (csi.params) |mode| self.setPrivateMode(mode, false),
+                    else => {},
+                },
+                // DA2: a VT220-class terminal, firmware 10.
+                '>' => if (csi.final == 'c' and self.isTerminal()) self.reply("\x1b[>1;10;0c", .{}),
+                else => {},
+            }
+            return;
+        }
 
+        const terminal = self.isTerminal();
         switch (csi.final) {
-            // CUU / CUD / CUF / CUB: relative cursor movement.
+            // CUU / CUD / CUF / CUB: relative cursor movement, stopping at a
+            // scroll margin the cursor is inside.
             'A' => {
                 self.leaveWrap();
-                self.cursor_row -|= @intCast(csi.param(0, 1));
+                const top = if (self.cursor_row >= self.scroll_top) self.scroll_top else 0;
+                self.cursor_row = @max(top, self.cursor_row -| csi.param(0, 1));
             },
-            'B' => {
+            'B', 'e' => {
                 self.leaveWrap();
-                self.cursor_row = @min(self.cursor_row +| csi.param(0, 1), self.rows - 1);
+                const bottom = if (self.cursor_row <= self.scroll_bottom) self.scroll_bottom else self.rows - 1;
+                self.cursor_row = @min(self.cursor_row +| csi.param(0, 1), bottom);
             },
-            'C' => self.cursor_column = @min(self.cursor_column +| csi.param(0, 1), self.columns - 1),
+            'C', 'a' => self.cursor_column = @min(self.cursor_column +| csi.param(0, 1), self.columns - 1),
             'D' => {
                 self.leaveWrap();
                 self.cursor_column -|= @intCast(csi.param(0, 1));
@@ -487,21 +1192,20 @@ pub const VtScreen = struct {
                 self.cursor_row -|= @intCast(csi.param(0, 1));
                 self.cursor_column = 0;
             },
-            // CHA / VPA: absolute column, absolute row. One-based on the wire.
-            'G' => self.cursor_column = @min(csi.param(0, 1) - 1, self.columns - 1),
+            // CHA / HPA / VPA: absolute column, absolute row. One-based on the wire.
+            'G', '`' => self.cursor_column = @min(csi.param(0, 1) - 1, self.columns - 1),
             'd' => {
                 self.leaveWrap();
-                self.cursor_row = @min(csi.param(0, 1) - 1, self.rows - 1);
+                self.cursor_row = self.originRow(csi.param(0, 1) - 1);
             },
             // CUP / HVP: absolute position. This is how a full-screen interface
             // lays itself out, and ignoring it is what welds its words together.
             'H', 'f' => {
-                self.cursor_row = @min(csi.param(0, 1) - 1, self.rows - 1);
+                self.cursor_row = self.originRow(csi.param(0, 1) - 1);
                 self.cursor_column = @min(csi.param(1, 1) - 1, self.columns - 1);
             },
-            // ED / EL: erase in display, erase in line.
-            // ED 3 erases the scrollback alone, and there is none here.
-            'J' => if (csi.rawParam(0, 0) != 3) self.eraseDisplay(EraseExtent.fromParam(csi.rawParam(0, 0))),
+            // ED / EL: erase in display, erase in line. ED 3 erases the history alone.
+            'J' => if (csi.rawParam(0, 0) == 3) self.clearHistory() else self.eraseDisplay(EraseExtent.fromParam(csi.rawParam(0, 0))),
             'K' => self.eraseLine(EraseExtent.fromParam(csi.rawParam(0, 0))),
             // IL / DL: insert and delete whole rows, and home the column.
             'L' => {
@@ -517,13 +1221,267 @@ pub const VtScreen = struct {
             '@' => self.insertCharacters(csi.param(0, 1)),
             // ECH: blank characters without moving anything.
             'X' => self.eraseCharacters(csi.param(0, 1)),
-            // SU / SD: scroll the screen.
-            'S' => self.scrollUp(csi.param(0, 1)),
-            'T' => self.scrollDown(csi.param(0, 1)),
-            // SGR ('m') and the rest set attributes or modes this grid does not
-            // carry.
+            // SU / SD: scroll the region.
+            'S' => self.scrollRows(self.scroll_top, self.scroll_bottom, csi.param(0, 1), .up, true),
+            'T' => self.scrollRows(self.scroll_top, self.scroll_bottom, csi.param(0, 1), .down, false),
+            // SGR: the pen's colours and attributes.
+            'm' => self.applySgr(csi),
+            // DSR: the terminal's status, or where the cursor is.
+            'n' => if (terminal) self.reportStatus(csi.rawParam(0, 0)),
+            // DA1: a VT100 with advanced video.
+            'c' => if (terminal and csi.rawParam(0, 0) == 0) self.reply("\x1b[?1;2c", .{}),
+            // DECSTBM: the scroll region.
+            'r' => if (terminal) self.setScrollRegion(csi),
+            // SCOSC / SCORC: save and restore the cursor.
+            's' => if (terminal) self.saveCursor(),
+            'u' => if (terminal) self.restoreCursor(),
+            // REP: the character just printed, again; nothing after anything
+            // else, and never more than fit before the bottom margin.
+            'b' => if (terminal) if (self.last_printed) |character| {
+                const count = @min(csi.param(0, 1), self.repeatRoom(character));
+                for (0..count) |_| self.putCodepoint(character);
+            },
+            // The rest set modes this grid does not carry.
             else => {},
         }
+    }
+
+    /// How many copies of a character REP may write: as many as fit between
+    /// the cursor and the bottom margin (the line's end with autowrap off),
+    /// so a repeat never scrolls. A program repeats a run within a line; a
+    /// few bytes asking for more would cost a screenful of scrolls each.
+    ///
+    /// - `self`: the screen.
+    /// - `character`: the character to repeat.
+    /// - Returns: the most copies.
+    fn repeatRoom(self: *const Self, character: u21) usize {
+        // As `putCodepoint` counts it: one cell for a character wider than the screen.
+        var width: usize = CharacterWidth.of(character);
+        if (width == 0 or width > self.columns) width = 1;
+        // The cursor's row (none of it past a deferred wrap), then whole rows,
+        // a wide character that does not fit at a row's end wrapping whole.
+        const first = (self.columns - @min(self.cursor_column, self.columns)) / width;
+        if (!self.autowrap) return first;
+        const bottom = if (self.cursor_row <= self.scroll_bottom) self.scroll_bottom else self.rows - 1;
+        const rows_below: usize = bottom - self.cursor_row;
+        return first + rows_below * (self.columns / width);
+    }
+
+    /// The row a one-based-less absolute row lands on: inside the scroll
+    /// region with origin mode on, else on the screen.
+    ///
+    /// - `self`: the screen.
+    /// - `row`: the row asked for, from 0.
+    /// - Returns: the row, clamped.
+    fn originRow(self: *const Self, row: u16) u16 {
+        if (self.origin_mode) return @min(self.scroll_top +| row, self.scroll_bottom);
+        return @min(row, self.rows - 1);
+    }
+
+    /// Sets or resets one DEC private mode (`ESC[?n h` / `l`).
+    ///
+    /// - `self`: the screen.
+    /// - `mode`: the mode's number.
+    /// - `on`: true to set it.
+    fn setPrivateMode(self: *Self, mode: u16, on: bool) void {
+        const terminal = self.isTerminal();
+        switch (mode) {
+            1 => self.application_cursor = on,
+            6 => if (terminal) {
+                self.origin_mode = on;
+                self.cursor_row = if (on) self.scroll_top else 0;
+                self.cursor_column = 0;
+            },
+            7 => if (terminal) {
+                self.autowrap = on;
+            },
+            25 => self.cursor_visible = on,
+            9, 1000, 1002, 1003 => self.mouse_tracking = if (on) mod.VtMouseTracking.fromMode(mode).? else .off,
+            1004 => self.focus_reporting = on,
+            1006 => self.mouse_sgr = on,
+            2004 => self.bracketed_paste = on,
+            // The alternate screen: 47 switches, 1047 also clears it on the
+            // way out, 1049 also saves the cursor and clears it on the way in.
+            47, 1047 => if (terminal) {
+                if (on) self.enterAlternate(false) else self.leaveAlternate(mode == 1047);
+            },
+            1049 => if (terminal) {
+                if (on) {
+                    if (self.alternate) return;
+                    self.saveCursor();
+                    self.enterAlternate(true);
+                } else {
+                    if (!self.alternate) return;
+                    self.leaveAlternate(false);
+                    self.restoreCursor();
+                }
+            },
+            else => {},
+        }
+    }
+
+    /// Brings up the alternate screen (`.terminal` only).
+    ///
+    /// - `self`: the screen.
+    /// - `clear_first`: blank it as it comes up.
+    fn enterAlternate(self: *Self, clear_first: bool) void {
+        if (self.alternate or !self.isTerminal()) return;
+        self.main_cursor_row = self.cursor_row;
+        self.swapScreens();
+        self.alternate = true;
+        if (clear_first) self.eraseDisplay(.all);
+    }
+
+    /// Goes back to the main screen.
+    ///
+    /// - `self`: the screen.
+    /// - `clear_first`: blank the alternate screen as it goes.
+    fn leaveAlternate(self: *Self, clear_first: bool) void {
+        if (!self.alternate) return;
+        if (clear_first) self.eraseDisplay(.all);
+        self.swapScreens();
+        self.alternate = false;
+    }
+
+    /// Exchanges the shown grid, and its saved cursor, with the other one.
+    ///
+    /// - `self`: the screen.
+    fn swapScreens(self: *Self) void {
+        std.mem.swap([]u21, &self.cells, &self.other_cells);
+        std.mem.swap([]mod.VtStyle, &self.styles, &self.other_styles);
+        std.mem.swap(SavedCursor, &self.saved, &self.other_saved);
+    }
+
+    /// Sets the scroll region (DECSTBM) and homes the cursor; one smaller
+    /// than two rows is ignored.
+    ///
+    /// - `self`: the screen.
+    /// - `csi`: the sequence: top and bottom rows, one-based.
+    fn setScrollRegion(self: *Self, csi: mod.VtCsi) void {
+        const top = csi.param(0, 1) - 1;
+        const bottom = @min(csi.param(1, self.rows), self.rows) - 1;
+        if (top >= bottom) return;
+        self.scroll_top = top;
+        self.scroll_bottom = bottom;
+        self.cursor_row = if (self.origin_mode) top else 0;
+        self.cursor_column = 0;
+    }
+
+    /// Answers a device status report (DSR 5 and 6).
+    ///
+    /// - `self`: the screen.
+    /// - `kind`: 5 for the status, 6 for the cursor's position.
+    fn reportStatus(self: *Self, kind: u16) void {
+        switch (kind) {
+            5 => self.reply("\x1b[0n", .{}),
+            6 => {
+                const top: u16 = if (self.origin_mode) self.scroll_top else 0;
+                const row = self.cursor_row - @min(top, self.cursor_row) + 1;
+                const column = @min(self.cursor_column, self.columns - 1) + 1;
+                self.reply("\x1b[{d};{d}R", .{ row, column });
+            },
+            else => {},
+        }
+    }
+
+    /// Applies SGR: the pen's colours and attributes, each parameter in turn.
+    ///
+    /// - `self`: the screen.
+    /// - `csi`: the sequence; no parameters resets the pen.
+    fn applySgr(self: *Self, csi: mod.VtCsi) void {
+        const params = csi.params;
+        if (params.len == 0) {
+            self.pen = .{};
+            return;
+        }
+        var index: usize = 0;
+        while (index < params.len) : (index += 1) {
+            switch (params[index]) {
+                0 => self.pen = .{},
+                1 => self.pen.bold = true,
+                2 => self.pen.faint = true,
+                3 => self.pen.italic = true,
+                4, 21 => self.pen.underline = true,
+                5, 6 => self.pen.blink = true,
+                7 => self.pen.inverse = true,
+                8 => self.pen.invisible = true,
+                9 => self.pen.strikethrough = true,
+                22 => {
+                    self.pen.bold = false;
+                    self.pen.faint = false;
+                },
+                23 => self.pen.italic = false,
+                24 => self.pen.underline = false,
+                25 => self.pen.blink = false,
+                27 => self.pen.inverse = false,
+                28 => self.pen.invisible = false,
+                29 => self.pen.strikethrough = false,
+                30...37 => |value| self.pen.foreground = .{ .indexed = @intCast(value - 30) },
+                39 => self.pen.foreground = .default,
+                40...47 => |value| self.pen.background = .{ .indexed = @intCast(value - 40) },
+                49 => self.pen.background = .default,
+                90...97 => |value| self.pen.foreground = .{ .indexed = @intCast(value - 90 + 8) },
+                100...107 => |value| self.pen.background = .{ .indexed = @intCast(value - 100 + 8) },
+                38 => if (Self.extendedColor(params, &index)) |color| {
+                    self.pen.foreground = color;
+                },
+                48 => if (Self.extendedColor(params, &index)) |color| {
+                    self.pen.background = color;
+                },
+                // The underline's colour: read past, not kept.
+                58 => _ = Self.extendedColor(params, &index),
+                else => {},
+            }
+        }
+    }
+
+    /// Reads an extended colour after a 38, 48 or 58: `5;n` (indexed) or
+    /// `2;r;g;b` (24-bit), moving `index` past what it read.
+    ///
+    /// - `params`: the sequence's parameters.
+    /// - `index`: the 38, 48 or 58; left at the colour's last parameter.
+    /// - Returns: the colour, or null when the parameters do not make one.
+    fn extendedColor(params: []const u16, index: *usize) ?mod.VtColor {
+        if (index.* + 1 >= params.len) return null;
+        switch (params[index.* + 1]) {
+            5 => {
+                if (index.* + 2 >= params.len) {
+                    index.* = params.len;
+                    return null;
+                }
+                const value = params[index.* + 2];
+                index.* += 2;
+                return .{ .indexed = std.math.lossyCast(u8, value) };
+            },
+            2 => {
+                if (index.* + 4 >= params.len) {
+                    index.* = params.len;
+                    return null;
+                }
+                const color: mod.VtColor = .{ .rgb = .{
+                    std.math.lossyCast(u8, params[index.* + 2]),
+                    std.math.lossyCast(u8, params[index.* + 3]),
+                    std.math.lossyCast(u8, params[index.* + 4]),
+                } };
+                index.* += 4;
+                return color;
+            },
+            else => return null,
+        }
+    }
+
+    /// The cursor's row, for an edit that stays inside it.
+    ///
+    /// - `self`: the screen.
+    /// - Returns: the row's cells and renditions, borrowed from the grids,
+    ///   and the cursor's column in it.
+    fn cursorRow(self: *const Self) CursorRow {
+        const start = @as(usize, self.cursor_row) * self.columns;
+        return .{
+            .cells = self.cells[start..][0..self.columns],
+            .styles = self.styles[start..][0..self.columns],
+            .column = @min(self.cursor_column, self.columns - 1),
+        };
     }
 
     /// Erases part of the screen relative to the cursor.
@@ -532,11 +1490,24 @@ pub const VtScreen = struct {
     /// - `extent`: which part to erase.
     /// - Returns: nothing.
     fn eraseDisplay(self: *const Self, extent: EraseExtent) void {
-        const cursor = @as(usize, self.cursor_row) * self.columns + @min(self.cursor_column, self.columns - 1);
+        const row = self.cursorRow();
+        const cursor = @as(usize, self.cursor_row) * self.columns + row.column;
+        const fill = self.eraseStyle();
         switch (extent) {
-            .toEnd => @memset(self.cells[cursor..], blank),
-            .toStart => @memset(self.cells[0 .. cursor + 1], blank),
-            .all => @memset(self.cells, blank),
+            .toEnd => {
+                unsplitWide(row.cells, row.styles, row.column, fill);
+                @memset(self.cells[cursor..], blank);
+                @memset(self.styles[cursor..], fill);
+            },
+            .toStart => {
+                unsplitWide(row.cells, row.styles, row.column + 1, fill);
+                @memset(self.cells[0 .. cursor + 1], blank);
+                @memset(self.styles[0 .. cursor + 1], fill);
+            },
+            .all => {
+                @memset(self.cells, blank);
+                @memset(self.styles, fill);
+            },
         }
     }
 
@@ -546,12 +1517,23 @@ pub const VtScreen = struct {
     /// - `extent`: which part to erase.
     /// - Returns: nothing.
     fn eraseLine(self: *const Self, extent: EraseExtent) void {
-        const line = self.cells[@as(usize, self.cursor_row) * self.columns ..][0..self.columns];
-        const column = @min(self.cursor_column, self.columns - 1);
+        const row = self.cursorRow();
+        const fill = self.eraseStyle();
         switch (extent) {
-            .toEnd => @memset(line[column..], blank),
-            .toStart => @memset(line[0 .. column + 1], blank),
-            .all => @memset(line, blank),
+            .toEnd => {
+                unsplitWide(row.cells, row.styles, row.column, fill);
+                @memset(row.cells[row.column..], blank);
+                @memset(row.styles[row.column..], fill);
+            },
+            .toStart => {
+                unsplitWide(row.cells, row.styles, row.column + 1, fill);
+                @memset(row.cells[0 .. row.column + 1], blank);
+                @memset(row.styles[0 .. row.column + 1], fill);
+            },
+            .all => {
+                @memset(row.cells, blank);
+                @memset(row.styles, fill);
+            },
         }
     }
 
@@ -561,10 +1543,13 @@ pub const VtScreen = struct {
     /// - `count`: characters to blank.
     /// - Returns: nothing.
     fn eraseCharacters(self: *const Self, count: u16) void {
-        const line = self.cells[@as(usize, self.cursor_row) * self.columns ..][0..self.columns];
-        const column = @min(self.cursor_column, self.columns - 1);
-        const end = @min(@as(usize, column) + count, line.len);
-        @memset(line[column..end], blank);
+        const row = self.cursorRow();
+        const end = @min(row.column + count, row.cells.len);
+        const fill = self.eraseStyle();
+        unsplitWide(row.cells, row.styles, row.column, fill);
+        unsplitWide(row.cells, row.styles, end, fill);
+        @memset(row.cells[row.column..end], blank);
+        @memset(row.styles[row.column..end], fill);
     }
 
     /// Deletes characters at the cursor, pulling the rest of the row left.
@@ -573,12 +1558,18 @@ pub const VtScreen = struct {
     /// - `count`: characters to delete.
     /// - Returns: nothing.
     fn deleteCharacters(self: *const Self, count: u16) void {
-        const line = self.cells[@as(usize, self.cursor_row) * self.columns ..][0..self.columns];
-        const column = @min(self.cursor_column, self.columns - 1);
-        const removed = @min(@as(usize, count), line.len - column);
+        const row = self.cursorRow();
+        const removed = @min(@as(usize, count), row.cells.len - row.column);
+        const kept_end = row.cells.len - removed;
+        const fill = self.eraseStyle();
+        // Both ends of what goes: a character half deleted goes whole.
+        unsplitWide(row.cells, row.styles, row.column, fill);
+        unsplitWide(row.cells, row.styles, row.column + removed, fill);
 
-        std.mem.copyForwards(u21, line[column .. line.len - removed], line[column + removed ..]);
-        @memset(line[line.len - removed ..], blank);
+        std.mem.copyForwards(u21, row.cells[row.column..kept_end], row.cells[row.column + removed ..]);
+        std.mem.copyForwards(mod.VtStyle, row.styles[row.column..kept_end], row.styles[row.column + removed ..]);
+        @memset(row.cells[kept_end..], blank);
+        @memset(row.styles[kept_end..], fill);
     }
 
     /// Inserts blanks at the cursor, pushing the rest of the row right.
@@ -587,42 +1578,41 @@ pub const VtScreen = struct {
     /// - `count`: blanks to insert.
     /// - Returns: nothing.
     fn insertCharacters(self: *const Self, count: u16) void {
-        const line = self.cells[@as(usize, self.cursor_row) * self.columns ..][0..self.columns];
-        const column = @min(self.cursor_column, self.columns - 1);
-        const added = @min(@as(usize, count), line.len - column);
+        const row = self.cursorRow();
+        const added = @min(@as(usize, count), row.cells.len - row.column);
+        const moved_end = row.cells.len - added;
+        const fill = self.eraseStyle();
+        // The insertion point, and the cells pushed off the end: a character
+        // parted by either goes whole.
+        unsplitWide(row.cells, row.styles, row.column, fill);
+        unsplitWide(row.cells, row.styles, moved_end, fill);
 
-        std.mem.copyBackwards(u21, line[column + added ..], line[column .. line.len - added]);
-        @memset(line[column .. column + added], blank);
+        std.mem.copyBackwards(u21, row.cells[row.column + added ..], row.cells[row.column..moved_end]);
+        std.mem.copyBackwards(mod.VtStyle, row.styles[row.column + added ..], row.styles[row.column..moved_end]);
+        @memset(row.cells[row.column..][0..added], blank);
+        @memset(row.styles[row.column..][0..added], fill);
     }
 
-    /// Inserts blank rows at the cursor, pushing the rows below down.
+    /// Inserts blank rows at the cursor, pushing the rows below down to the
+    /// region's bottom; nothing when the cursor is outside the region.
     ///
     /// - `self`: the screen to edit.
     /// - `count`: rows to insert.
     /// - Returns: nothing.
-    fn insertLines(self: *const Self, count: u16) void {
-        const below = self.rows - self.cursor_row;
-        const added = @min(count, below);
-        const region = self.cells[@as(usize, self.cursor_row) * self.columns ..];
-        const moved = @as(usize, below - added) * self.columns;
-
-        std.mem.copyBackwards(u21, region[@as(usize, added) * self.columns ..], region[0..moved]);
-        @memset(region[0 .. @as(usize, added) * self.columns], blank);
+    fn insertLines(self: *Self, count: u16) void {
+        if (self.cursor_row < self.scroll_top or self.cursor_row > self.scroll_bottom) return;
+        self.scrollRows(self.cursor_row, self.scroll_bottom, count, .down, false);
     }
 
-    /// Deletes rows at the cursor, pulling the rows below up.
+    /// Deletes rows at the cursor, pulling the rows below up from the
+    /// region's bottom; nothing when the cursor is outside the region.
     ///
     /// - `self`: the screen to edit.
     /// - `count`: rows to delete.
     /// - Returns: nothing.
-    fn deleteLines(self: *const Self, count: u16) void {
-        const below = self.rows - self.cursor_row;
-        const removed = @min(count, below);
-        const region = self.cells[@as(usize, self.cursor_row) * self.columns ..];
-        const moved = @as(usize, below - removed) * self.columns;
-
-        std.mem.copyForwards(u21, region[0..moved], region[@as(usize, removed) * self.columns ..]);
-        @memset(region[moved..], blank);
+    fn deleteLines(self: *Self, count: u16) void {
+        if (self.cursor_row < self.scroll_top or self.cursor_row > self.scroll_bottom) return;
+        self.scrollRows(self.cursor_row, self.scroll_bottom, count, .up, false);
     }
 };
 
@@ -864,4 +1854,452 @@ test "screen homes the column when it inserts or deletes rows" {
     const deleted = try renderAfterOwned(allocator, 10, 3, "ab\r\ncd\x1b[1;3H\x1b[1Mxy");
     defer allocator.free(deleted);
     try std.testing.expectEqualStrings("xy", deleted);
+}
+
+/// A terminal screen with a history, for the tests of `.terminal` mode.
+///
+/// - `allocator`: backs the screen.
+/// - `columns`: screen width.
+/// - `rows`: screen height.
+/// - Returns: the screen; propagates allocation failure.
+fn terminalScreen(allocator: std.mem.Allocator, columns: u16, rows: u16) !mod.VtScreen {
+    return mod.VtScreen.initWithOptions(allocator, columns, rows, .{ .mode = .terminal, .scrollback_limit = 100 });
+}
+
+test "SGR sets colours and attributes cell by cell" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 20, 2);
+    defer screen.deinit();
+
+    try screen.write("\x1b[1;31mR\x1b[0m\x1b[38;5;200mI\x1b[48;2;1;2;3mT\x1b[0;7;4;3;94mX\x1b[22;27mY\x1b[mZ");
+    try std.testing.expect(screen.styles[0].bold);
+    try std.testing.expect(screen.styles[0].foreground.eql(.{ .indexed = 1 }));
+    try std.testing.expect(screen.styles[1].foreground.eql(.{ .indexed = 200 }));
+    try std.testing.expect(!screen.styles[1].bold);
+    try std.testing.expect(screen.styles[2].background.eql(.{ .rgb = .{ 1, 2, 3 } }));
+    try std.testing.expect(screen.styles[3].inverse and screen.styles[3].underline and screen.styles[3].italic);
+    try std.testing.expect(screen.styles[3].foreground.eql(.{ .indexed = 12 }));
+    try std.testing.expect(!screen.styles[4].inverse and screen.styles[4].underline);
+    try std.testing.expect(screen.styles[5].eql(.{}));
+    // The text is the same as without the colours.
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("RITXYZ", text);
+}
+
+test "a truncated extended colour is dropped rather than read past the end" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 10, 1);
+    defer screen.deinit();
+    try screen.write("\x1b[38;2;10mA\x1b[48;5mB");
+    try std.testing.expect(screen.styles[0].foreground.eql(.default));
+    try std.testing.expect(screen.styles[1].background.eql(.default));
+}
+
+test "an erase leaves the pen's background" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 6, 2);
+    defer screen.deinit();
+    try screen.write("abc\x1b[44m\x1b[1;2H\x1b[K");
+    try std.testing.expect(screen.styles[0].background.eql(.default));
+    try std.testing.expect(screen.styles[1].background.eql(.{ .indexed = 4 }));
+    try std.testing.expect(screen.styles[5].background.eql(.{ .indexed = 4 }));
+}
+
+test "lines scrolled off the top are kept in the history, oldest first" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.initWithOptions(allocator, 8, 2, .{ .scrollback_limit = 2 });
+    defer screen.deinit();
+
+    try screen.write("one\r\ntwo\r\n\x1b[32mthree\x1b[m\r\nfour");
+    try std.testing.expectEqual(@as(usize, 2), screen.historyCount());
+    try std.testing.expectEqual(@as(usize, 4), screen.lineCount());
+    try std.testing.expectEqual(@as(usize, 3), screen.line(0).cells.len);
+    try std.testing.expectEqual(@as(u21, 'o'), screen.line(0).character(0));
+    try std.testing.expectEqual(@as(u21, 't'), screen.line(1).character(0));
+    try std.testing.expectEqual(@as(u21, 't'), screen.line(2).character(0));
+    try std.testing.expect(screen.line(2).style(0).foreground.eql(.{ .indexed = 2 }));
+    try std.testing.expectEqual(@as(u21, 'f'), screen.line(3).character(0));
+
+    // Full: the oldest goes, and is counted.
+    try screen.write("\r\nfive");
+    try std.testing.expectEqual(@as(usize, 2), screen.historyCount());
+    try std.testing.expectEqual(@as(u64, 1), screen.history_dropped);
+    try std.testing.expectEqual(@as(u21, 'w'), screen.line(0).character(1));
+
+    // ED 3 forgets it, and the screen stays.
+    try screen.write("\x1b[3J");
+    try std.testing.expectEqual(@as(usize, 0), screen.historyCount());
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("four\nfive", text);
+}
+
+test "deleting the top line is not a scroll into the history" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 8, 3);
+    defer screen.deinit();
+    try screen.write("a\r\nb\x1b[1;1H\x1b[M");
+    try std.testing.expectEqual(@as(usize, 0), screen.historyCount());
+}
+
+test "the alternate screen comes and goes, and the main screen and cursor come back" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 3);
+    defer screen.deinit();
+
+    try screen.write("main\x1b[?1049h");
+    try std.testing.expect(screen.alternate);
+    try std.testing.expectEqual(@as(u21, ' '), screen.cells[0]);
+    try screen.write("\x1b[2;1Halt\r\n\r\n\r\nmore");
+    // The alternate screen keeps no history.
+    try std.testing.expectEqual(@as(usize, 0), screen.historyCount());
+    try screen.write("\x1b[?1049l");
+    try std.testing.expect(!screen.alternate);
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("main", text);
+    try std.testing.expectEqual(@as(u16, 4), screen.cursor_column);
+    try std.testing.expectEqual(@as(u16, 0), screen.cursor_row);
+}
+
+test "a capture ignores the alternate screen and the scroll region" {
+    const allocator = std.testing.allocator;
+    const text = try renderAfterOwned(allocator, 10, 3, "keep\x1b[?1049h\x1b[2;3r\x1b[3;1Hx\r\ny");
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("\nx\ny", text);
+}
+
+test "a scroll region scrolls only its own rows" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 4);
+    defer screen.deinit();
+
+    try screen.write("head\x1b[2;3r\x1b[2;1Hone\r\ntwo\r\nthree\x1b[r\x1b[4;1Hfoot");
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("head\ntwo\nthree\nfoot", text);
+    // A region that is not the whole screen keeps nothing.
+    try std.testing.expectEqual(@as(usize, 0), screen.historyCount());
+
+    // Reverse index at the region's top scrolls it down.
+    try screen.write("\x1b[2;3r\x1b[2;1H\x1bM");
+    const reversed = try screen.renderOwned(allocator);
+    defer allocator.free(reversed);
+    try std.testing.expectEqualStrings("head\n\ntwo\nfoot", reversed);
+}
+
+test "origin mode counts rows from the region's top" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 5);
+    defer screen.deinit();
+    try screen.write("\x1b[2;4r\x1b[?6h\x1b[1;1Hx\x1b[9;1Hy");
+    try std.testing.expectEqual(@as(u21, 'x'), screen.cells[10]);
+    try std.testing.expectEqual(@as(u21, 'y'), screen.cells[30]);
+}
+
+test "a terminal answers the queries a program waits on" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 20, 5);
+    defer screen.deinit();
+    screen.setReplyColors(.{ 0xff, 0xff, 0xff }, .{ 0x12, 0x34, 0x56 });
+
+    try screen.write("\x1b[3;5H\x1b[6n\x1b[c\x1b[5n\x1b]11;?\x07");
+    try std.testing.expectEqualStrings("\x1b[3;5R\x1b[?1;2c\x1b[0n\x1b]11;rgb:1212/3434/5656\x1b\\", screen.pendingReplies());
+    screen.clearReplies();
+    try std.testing.expectEqualStrings("", screen.pendingReplies());
+
+    // A capture answers nothing: nobody reads its replies.
+    var capture = try mod.VtScreen.init(allocator, 20, 5);
+    defer capture.deinit();
+    try capture.write("\x1b[6n\x1b[c");
+    try std.testing.expectEqualStrings("", capture.pendingReplies());
+}
+
+test "the modes a program sets are kept" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 20, 5);
+    defer screen.deinit();
+
+    try screen.write("\x1b[?25l\x1b[?2004h\x1b[?1h\x1b[?1002;1006h\x1b[5 q\x1b=");
+    try std.testing.expect(!screen.cursor_visible);
+    try std.testing.expect(screen.bracketed_paste);
+    try std.testing.expect(screen.application_cursor);
+    try std.testing.expect(screen.application_keypad);
+    try std.testing.expectEqual(mod.VtMouseTracking.buttonMotion, screen.mouse_tracking);
+    try std.testing.expect(screen.mouse_sgr);
+    try std.testing.expectEqual(mod.VtCursorShape.bar, screen.cursor_shape);
+
+    try screen.write("\x1b[?25h\x1b[?2004l\x1b[?1l\x1b[?1002l\x1b>");
+    try std.testing.expect(screen.cursor_visible);
+    try std.testing.expect(!screen.bracketed_paste);
+    try std.testing.expect(!screen.application_cursor);
+    try std.testing.expect(!screen.application_keypad);
+    try std.testing.expectEqual(mod.VtMouseTracking.off, screen.mouse_tracking);
+
+    // RIS puts them back.
+    try screen.write("\x1b[?25l\x1b[31mx\x1bc");
+    try std.testing.expect(screen.cursor_visible);
+    try std.testing.expect(screen.pen.eql(.{}));
+}
+
+test "the window title is kept, cut at a character boundary" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 20, 2);
+    defer screen.deinit();
+    try screen.write("\x1b]0;first\x07\x1b]2;second\x1b\\");
+    try std.testing.expectEqualStrings("second", screen.title());
+
+    var long: [mod.VtScreen.max_title + 2]u8 = @splat('a');
+    // A two-byte character straddling the limit is dropped whole.
+    long[mod.VtScreen.max_title - 1] = 0xc3;
+    long[mod.VtScreen.max_title] = 0xa9;
+    try screen.write("\x1b]2;");
+    try screen.write(&long);
+    try screen.write("\x07");
+    try std.testing.expectEqual(mod.VtScreen.max_title - 1, screen.title().len);
+}
+
+test "a terminal gives a wide character two cells and a combining mark none" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 5, 2);
+    defer screen.deinit();
+
+    try screen.write("中a\u{301}b");
+    try std.testing.expectEqual(@as(u21, '中'), screen.cells[0]);
+    try std.testing.expectEqual(mod.VtScreen.wide_continuation, screen.cells[1]);
+    try std.testing.expectEqual(@as(u21, 'a'), screen.cells[2]);
+    try std.testing.expectEqual(@as(u21, 'b'), screen.cells[3]);
+    try std.testing.expectEqual(@as(u16, 4), screen.cursor_column);
+    // One column left: the wide character wraps whole.
+    try screen.write("文");
+    try std.testing.expectEqual(@as(u21, ' '), screen.cells[4]);
+    try std.testing.expectEqual(@as(u21, '文'), screen.cells[5]);
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("中ab\n文", text);
+    // Overwriting half of one blanks the other half.
+    try screen.write("\x1b[1;2Hx");
+    try std.testing.expectEqual(@as(u21, ' '), screen.cells[0]);
+}
+
+test "a terminal without autowrap overwrites its last column" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 4, 2);
+    defer screen.deinit();
+    try screen.write("\x1b[?7labcdef");
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("abcf", text);
+}
+
+test "REP repeats the last character" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 2);
+    defer screen.deinit();
+    try screen.write("-\x1b[4b");
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("-----", text);
+}
+
+test "a shorter terminal keeps the cursor's row and sends the rows above to the history" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 4);
+    defer screen.deinit();
+    try screen.write("one\r\ntwo\r\nthree\r\n$ ");
+    try screen.resize(10, 2);
+    try std.testing.expectEqual(@as(u16, 1), screen.cursor_row);
+    try std.testing.expectEqual(@as(usize, 2), screen.historyCount());
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("three\n$", text);
+    // The alternate grid is resized with it.
+    try screen.write("\x1b[?1049hX\x1b[?1049l");
+    try std.testing.expectEqual(@as(usize, 20), screen.other_cells.len);
+}
+
+test "the bell is counted" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 4, 1);
+    defer screen.deinit();
+    try screen.write("\x07a\x07");
+    try std.testing.expectEqual(@as(u32, 2), screen.bell_count);
+}
+
+test "saving the cursor on the alternate screen leaves the main screen's alone" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 20, 5);
+    defer screen.deinit();
+
+    // A full-screen program that saves and restores the cursor itself.
+    try screen.write("\x1b[3;7H\x1b[?1049h\x1b[1;1H\x1b7\x1b[5;1H\x1b8\x1b[?1049l");
+    try std.testing.expectEqual(@as(u16, 2), screen.cursor_row);
+    try std.testing.expectEqual(@as(u16, 6), screen.cursor_column);
+}
+
+test "a shorter terminal keeps the main screen's prompt under the alternate screen" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 6);
+    defer screen.deinit();
+
+    try screen.write("a\r\nb\r\nc\r\nd\r\ne\r\n$ \x1b[?1049h\x1b[6;1Hvim");
+    try screen.resize(10, 3);
+    // The alternate screen keeps its own cursor's row, and no history.
+    try std.testing.expectEqual(@as(u16, 2), screen.cursor_row);
+    try std.testing.expectEqual(@as(usize, 3), screen.historyCount());
+
+    try screen.write("\x1b[?1049l");
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("d\ne\n$", text);
+    try std.testing.expectEqual(@as(u16, 2), screen.cursor_row);
+    try std.testing.expectEqual(@as(u16, 2), screen.cursor_column);
+    try std.testing.expectEqual(@as(u21, 'c'), screen.line(2).character(0));
+}
+
+test "a reply that cannot be allocated is dropped, and the stream goes on" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var screen = try terminalScreen(failing.allocator(), 10, 3);
+    defer screen.deinit();
+
+    // Every allocation from here on fails.
+    failing.fail_index = failing.alloc_index;
+    try screen.write("\x1b[6n\x1b[2;1Hok");
+    try std.testing.expectEqualStrings("", screen.pendingReplies());
+    const text = try screen.renderOwned(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("\nok", text);
+}
+
+test "RIS resets a capture's pen and modes as well as its text" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 10, 2);
+    defer screen.deinit();
+
+    try screen.write("old\x1b[31;1m\x1b[?25l\x1b7\x1bcx\x1b8");
+    try std.testing.expect(screen.styles[0].eql(.{}));
+    try std.testing.expect(screen.cursor_visible);
+    try std.testing.expectEqual(@as(u16, 0), screen.cursor_column);
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("x", text);
+}
+
+test "the alternate screen is cleared alike coming and going" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 4, 2);
+    defer screen.deinit();
+
+    // 1047 clears on the way out; 47 shows that screen again as it was left.
+    try screen.write("\x1b[44m\x1b[?1047hX\x1b[?1047l\x1b[?47h");
+    try std.testing.expectEqual(@as(u21, ' '), screen.cells[0]);
+    try std.testing.expect(screen.styles[0].background.eql(.{ .indexed = 4 }));
+}
+
+test "REP repeats nothing after anything but a printed character" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 2);
+    defer screen.deinit();
+    try screen.write("a\r\x1b[3bx\x1b[1m\x1b[2b");
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("x", text);
+}
+
+test "an edit that parts a wide character blanks both its halves" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct {
+        const Self = @This();
+
+        columns: u16,
+        bytes: []const u8,
+        rendered: []const u8,
+    }{
+        // Erase in line from its second half; erase in display up to its first.
+        .{ .columns = 5, .bytes = "中文\x1b[1;2H\x1b[K", .rendered = "" },
+        .{ .columns = 5, .bytes = "中文\x1b[1;3H\x1b[1J", .rendered = "" },
+        // Erase characters over its first half.
+        .{ .columns = 5, .bytes = "中文\x1b[1;3H\x1b[1X", .rendered = "中" },
+        // Delete at its second half: the rest moves up whole.
+        .{ .columns = 5, .bytes = "中文x\x1b[1;2H\x1b[P", .rendered = " 文x" },
+        // Insert at its second half, and push one half off the end.
+        .{ .columns = 5, .bytes = "中文\x1b[1;2H\x1b[@", .rendered = "   文" },
+        .{ .columns = 4, .bytes = "ab中\x1b[1;1H\x1b[@", .rendered = " ab" },
+    };
+    for (cases) |case| {
+        var screen = try terminalScreen(allocator, case.columns, 2);
+        defer screen.deinit();
+        try screen.write(case.bytes);
+        const rendered = try screen.renderOwned(allocator);
+        defer allocator.free(rendered);
+        try std.testing.expectEqualStrings(case.rendered, rendered);
+        for (screen.cells, 0..) |cell, index| {
+            // No second half without its first.
+            if (cell == mod.VtScreen.wide_continuation) try std.testing.expect(index % case.columns > 0 and screen.cells[index - 1] != ' ');
+        }
+    }
+}
+
+test "a narrower terminal drops a wide character its new edge cuts" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 3, 2);
+    defer screen.deinit();
+    try screen.write("a中");
+    try screen.resize(2, 2);
+    try std.testing.expectEqual(@as(u21, ' '), screen.cells[1]);
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("a", text);
+}
+
+test "DECSC saves the origin and autowrap modes with the cursor" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 5);
+    defer screen.deinit();
+    try screen.write("\x1b[2;4r\x1b[?6h\x1b[?7l\x1b7\x1b[?6l\x1b[?7h\x1b8");
+    try std.testing.expect(screen.origin_mode);
+    try std.testing.expect(!screen.autowrap);
+}
+
+test "a window title keeps no controls and no invalid UTF-8" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 20, 2);
+    defer screen.deinit();
+    // C0 (SOH), a stray byte, and C1 (NEL, as C2 85).
+    try screen.write("\x1b]2;a\x01b\xffc\xc2\x85d\x07");
+    try std.testing.expectEqualStrings("ab\u{fffd}cd", screen.title());
+}
+
+test "REP stops at the bottom margin rather than scroll" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 4, 3);
+    defer screen.deinit();
+
+    try screen.write("\x1b[2;1H-\x1b[100b");
+    try std.testing.expectEqual(@as(usize, 0), screen.historyCount());
+    const filled = try screen.renderOwned(allocator);
+    defer allocator.free(filled);
+    try std.testing.expectEqualStrings("\n----\n----", filled);
+
+    // Wide characters by whole rows; a scroll region's margin; no autowrap.
+    var wide = try terminalScreen(allocator, 5, 2);
+    defer wide.deinit();
+    try wide.write("中\x1b[9b");
+    const doubled = try wide.renderOwned(allocator);
+    defer allocator.free(doubled);
+    try std.testing.expectEqualStrings("中中\n中中", doubled);
+    try std.testing.expectEqual(@as(usize, 0), wide.historyCount());
+
+    var region = try terminalScreen(allocator, 3, 4);
+    defer region.deinit();
+    try region.write("\x1b[1;2r\x1b[1;1Hx\x1b[50b");
+    const margined = try region.renderOwned(allocator);
+    defer allocator.free(margined);
+    try std.testing.expectEqualStrings("xxx\nxxx", margined);
+
+    var unwrapped = try terminalScreen(allocator, 4, 2);
+    defer unwrapped.deinit();
+    try unwrapped.write("\x1b[?7la\x1b[50b");
+    try std.testing.expectEqual(@as(u16, 0), unwrapped.cursor_row);
 }
