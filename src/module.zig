@@ -1,6 +1,6 @@
 //! Library barrel for zigtty.
 //!
-//! The groups (`pty`, `vt`, `tty`, `serial`) each have a barrel of their own; this one
+//! The groups (`pty`, `vt`, `tty`, `serial`, `logging`) each have a barrel of their own; this one
 //! re-exports them as namespaces and every public type by name, so consumers
 //! write `zigtty.PtySession` whichever group it lives in.
 
@@ -22,6 +22,8 @@ pub const vt = @import("vt/module.zig");
 pub const tty = @import("tty/module.zig");
 /// Serial devices in raw mode (`src/serial/`).
 pub const serial = @import("serial/module.zig");
+/// `std.log` records kept in memory for a log pane (`src/logging/`).
+pub const logging = @import("logging/module.zig");
 
 // -----------------------------------------------------------------------------
 // Types
@@ -53,6 +55,8 @@ pub const VtCursorShape = vt.VtCursorShape;
 pub const VtDecoder = vt.VtDecoder;
 /// One decoded item from a terminal byte stream.
 pub const VtEvent = vt.VtEvent;
+/// A decoded escape with an intermediate byte (`ESC ( 0`, `ESC # 8`).
+pub const VtIntermediateEscape = vt.VtIntermediateEscape;
 /// One line of a screen's history or visible rows.
 pub const VtLine = vt.VtLine;
 /// Which mouse events a program asked to be told of.
@@ -67,6 +71,11 @@ pub const VtScreenMode = vt.VtScreenMode;
 pub const VtScreenOptions = vt.VtScreenOptions;
 /// A cell's rendition: its colours and SGR attributes.
 pub const VtStyle = vt.VtStyle;
+
+/// One record as a `LogRing` kept it.
+pub const LogRecord = logging.LogRecord;
+/// The newest `std.log` records, in a fixed ring, for a log pane.
+pub const LogRing = logging.LogRing;
 
 /// What `SerialPort.writeTyped` sends for Return; `void` on Windows.
 pub const SerialLineEnding = serial.SerialLineEnding;

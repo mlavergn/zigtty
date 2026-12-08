@@ -53,6 +53,8 @@ pub fn build(b: *std.Build) !void {
 
     const test_filter = b.option([]const u8, "test-filter", "Run unit tests that match filter") orelse "";
     options.addOption([]const u8, "test_filter", test_filter);
+    // What `VtScreen` answers XTVERSION with.
+    options.addOption([]const u8, "version", zon.version);
     const test_filters: []const []const u8 = if (test_filter.len > 0) &.{test_filter} else &.{};
 
     // -------------------------------------------------------------------------

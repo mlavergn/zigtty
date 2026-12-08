@@ -14,6 +14,8 @@ pub const VtCursorShape = @import("vt_cursor_shape.zig").VtCursorShape;
 pub const VtDecoder = @import("vt_decoder.zig").VtDecoder;
 /// One decoded item from a terminal byte stream.
 pub const VtEvent = @import("vt_event.zig").VtEvent;
+/// A decoded escape with an intermediate byte (`ESC ( 0`, `ESC # 8`).
+pub const VtIntermediateEscape = @import("vt_intermediate_escape.zig").VtIntermediateEscape;
 /// One line of a screen's history or visible rows.
 pub const VtLine = @import("vt_line.zig").VtLine;
 /// Which mouse events a program asked to be told of.

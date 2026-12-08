@@ -7,6 +7,9 @@ const mod = @import("module.zig");
 /// The stream is reduced to printable runs plus the control operations that
 /// carry meaning. What a consumer does with them — paint a grid, extract a
 /// transcript, diff successive repaints — is deliberately not decided here.
+///
+/// New kinds of event may arrive in a minor release, as the decoder learns
+/// more of the stream: switch on it with an `else` branch.
 pub const VtEvent = union(enum) {
     const Self = @This();
 
@@ -23,13 +26,20 @@ pub const VtEvent = union(enum) {
     tab,
     /// Audible bell (BEL, 0x07).
     bell,
+    /// Shift Out (SO, 0x0E): characters come from the G1 set.
+    shiftOut,
+    /// Shift In (SI, 0x0F): characters come from the G0 set again.
+    shiftIn,
     /// A control sequence: cursor movement, erasure, rendition, modes.
     csi: mod.VtCsi,
     /// An operating-system command, such as a window title.
     osc: mod.VtOsc,
     /// A two-byte escape such as `ESC c` (reset) or `ESC 7` (save cursor).
-    /// One with an intermediate byte (`ESC ( B`) is not reported.
+    /// One with an intermediate byte is `intermediateEscape`.
     escape: u8,
+    /// An escape with an intermediate byte, such as a character-set
+    /// designation (`ESC ( 0`).
+    intermediateEscape: mod.VtIntermediateEscape,
 };
 
 // -----------------------------------------------------------------------------

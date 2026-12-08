@@ -1,6 +1,7 @@
 const std = @import("std");
 const log = std.log.scoped(.zigtty_vt_screen);
 const mod = @import("module.zig");
+const config = @import("config");
 
 /// The part of the screen an erase applies to.
 ///
@@ -106,6 +107,132 @@ const CharacterWidth = struct {
     }
 };
 
+/// A character set G0 or G1 can be designated (`ESC ( F`, `ESC ) F`): what
+/// a printed ASCII character draws as while that set is in use.
+const CharacterSet = enum {
+    const Self = @This();
+
+    /// US ASCII (`B`): characters draw as themselves.
+    ascii,
+    /// DEC Special Graphics (`0`): the line-drawing set that ncurses draws
+    /// boxes with (`lqqk` for `┌──┐`).
+    decSpecialGraphics,
+    /// United Kingdom (`A`): `#` draws as `£`.
+    british,
+
+    /// What DEC Special Graphics draws for `_` (0x5F) through `~` (0x7E).
+    const dec_special_graphics = [_]u21{
+        ' ',    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0,
+        0x00B1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C,
+        0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534,
+        0x252C, 0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,
+    };
+
+    /// Maps a designation's final byte to the set it names.
+    ///
+    /// - `final`: the designation's final byte.
+    /// - Returns: the set; any this does not draw is taken as ASCII.
+    fn fromFinal(final: u8) Self {
+        return switch (final) {
+            '0' => .decSpecialGraphics,
+            'A' => .british,
+            else => .ascii,
+        };
+    }
+
+    /// The character a printed character draws as in this set.
+    ///
+    /// - `self`: the set.
+    /// - `codepoint`: the character printed.
+    /// - Returns: the character to draw; anything past ASCII is itself.
+    fn map(self: Self, codepoint: u21) u21 {
+        return switch (self) {
+            .ascii => codepoint,
+            .decSpecialGraphics => if (codepoint >= 0x5f and codepoint <= 0x7e) Self.dec_special_graphics[codepoint - 0x5f] else codepoint,
+            .british => if (codepoint == '#') 0x00A3 else codepoint,
+        };
+    }
+};
+
+/// One bit per column a screen can have.
+const TabStopBits = std.bit_set.Static(VtScreen.max_dimension);
+
+/// The columns a tab stops at: one every eight until a program sets its own
+/// (HTS, `ESC H`) or clears them (TBC, `ESC[g`, `ESC[3g`).
+const TabStops = struct {
+    const Self = @This();
+
+    /// Columns between the stops a screen starts with.
+    const interval: u16 = 8;
+
+    /// Whether a tab stops at each column.
+    stops: TabStopBits = Self.defaults(),
+
+    /// The stops a screen starts with: every `interval` columns, from the first.
+    ///
+    /// - Returns: the stops.
+    fn defaults() TabStopBits {
+        var stops: TabStopBits = .empty;
+        var column: usize = interval;
+        while (column < VtScreen.max_dimension) : (column += interval) stops.set(column);
+        return stops;
+    }
+
+    /// Puts the default stops back from a column on: the columns a screen
+    /// that gets wider gains.
+    ///
+    /// - `self`: the stops.
+    /// - `from`: the first column to reset.
+    fn resetFrom(self: *Self, from: u16) void {
+        const fresh = Self.defaults();
+        for (from..VtScreen.max_dimension) |column| self.stops.setValue(column, fresh.isSet(column));
+    }
+
+    /// Sets or clears the stop at a column.
+    ///
+    /// - `self`: the stops.
+    /// - `column`: the column, from 0.
+    /// - `on`: true to set it.
+    fn setAt(self: *Self, column: u16, on: bool) void {
+        self.stops.setValue(@min(column, VtScreen.max_dimension - 1), on);
+    }
+
+    /// Clears every stop.
+    ///
+    /// - `self`: the stops.
+    fn clearAll(self: *Self) void {
+        self.stops = .empty;
+    }
+
+    /// The first stop after a column, or the last column when there is none.
+    ///
+    /// - `self`: the stops.
+    /// - `column`: the cursor's column.
+    /// - `columns`: the screen's width.
+    /// - Returns: the column a tab moves to.
+    fn next(self: *const Self, column: u16, columns: u16) u16 {
+        var candidate = column +| 1;
+        while (candidate < columns) : (candidate += 1) {
+            if (self.stops.isSet(candidate)) return candidate;
+        }
+        return columns - 1;
+    }
+
+    /// The last stop before a column, or the first column when there is none.
+    ///
+    /// - `self`: the stops.
+    /// - `column`: the cursor's column.
+    /// - Returns: the column a back tab moves to.
+    fn previous(self: *const Self, column: u16) u16 {
+        var candidate = column;
+        while (candidate > 0) {
+            candidate -= 1;
+            if (self.stops.isSet(candidate)) return candidate;
+        }
+        return 0;
+    }
+};
+
 /// A line kept after it scrolled off the top, as long as it was written.
 const HistoryLine = struct {
     const Self = @This();
@@ -117,7 +244,8 @@ const HistoryLine = struct {
 };
 
 /// A cursor stashed by DECSC (`ESC 7`), SCOSC (`ESC[s`) or mode 1049, with
-/// what DECSC saves alongside it: the pen and the origin and autowrap modes.
+/// what DECSC saves alongside it: the pen, the origin and autowrap modes, and
+/// the character sets.
 const SavedCursor = struct {
     const Self = @This();
 
@@ -131,6 +259,10 @@ const SavedCursor = struct {
     origin_mode: bool = false,
     /// DECAWM: whether a character past the last column wrapped.
     autowrap: bool = true,
+    /// The sets designated as G0 and G1.
+    charsets: [2]CharacterSet = @splat(.ascii),
+    /// Whether G1 was in use (SO).
+    shift_out: bool = false,
 
     /// Keeps the cursor on a screen of a new size.
     ///
@@ -154,8 +286,9 @@ const CursorRow = struct {
     column: usize,
 };
 
-/// One character of a window title as it is kept (`VtScreen.setTitle`).
-const TitleCharacter = struct {
+/// One character of a window title or working directory as it is kept
+/// (`VtScreen.keepText`).
+const KeptCharacter = struct {
     const Self = @This();
 
     /// The title's bytes it was read from.
@@ -198,10 +331,6 @@ pub const VtScreen = struct {
     /// cell rather than desynchronising the rest of the run.
     const replacement: u21 = 0xFFFD;
 
-    /// Columns between tab stops. The VT default, and not configurable by any
-    /// sequence this handles.
-    const tab_width: u16 = 8;
-
     /// The most reply bytes held for a reader that never takes them.
     const max_reply_bytes: usize = 4096;
 
@@ -219,6 +348,10 @@ pub const VtScreen = struct {
     /// The longest window title kept (OSC 0 and 2), in bytes; a longer one
     /// is cut at a character boundary.
     pub const max_title: usize = 256;
+
+    /// The longest working directory kept (OSC 7), in bytes; a longer one is
+    /// cut at a character boundary.
+    pub const max_working_directory: usize = 1024;
 
     // Grid
     /// Backs the grids, the history and the replies.
@@ -265,6 +398,10 @@ pub const VtScreen = struct {
     /// The character just written, for REP (`ESC[n b`); null once anything
     /// else (a control, another sequence) comes between.
     last_printed: ?u21 = null,
+    /// The character sets designated as G0 (`ESC ( F`) and G1 (`ESC ) F`).
+    charsets: [2]CharacterSet = @splat(.ascii),
+    /// SO: printed characters come from G1 until SI.
+    shift_out: bool = false,
 
     // Decoding
     /// Bytes of a character the previous run ended in the middle of. A run ends
@@ -277,6 +414,8 @@ pub const VtScreen = struct {
     decoder: mod.VtDecoder = .{},
 
     // Modes
+    /// The columns a tab stops at, shared by both screens.
+    tab_stops: TabStops = .{},
     /// The scroll region's top row (`ESC[r`; `.terminal` only, else 0).
     scroll_top: u16 = 0,
     /// The scroll region's bottom row, inclusive (`.terminal` only, else the last row).
@@ -286,6 +425,9 @@ pub const VtScreen = struct {
     /// DECAWM (mode 7): a character past the last column wraps (`.terminal`
     /// only; a capture always wraps).
     autowrap: bool = true,
+    /// IRM (mode 4): a character pushes the rest of its row right rather than
+    /// replacing the one under the cursor.
+    insert_mode: bool = false,
     /// DECCKM (mode 1): the arrow keys send `ESC O A` rather than `ESC [ A`.
     application_cursor: bool = false,
     /// DECKPAM (`ESC =`): the keypad sends application sequences.
@@ -302,12 +444,27 @@ pub const VtScreen = struct {
     mouse_sgr: bool = false,
     /// Mode 1004: focus changes are reported (`ESC[I`, `ESC[O`).
     focus_reporting: bool = false,
+    /// DECSCNM (mode 5): the whole screen is drawn in reverse video.
+    reverse_video: bool = false,
+    /// Mode 1007: on the alternate screen, the wheel is to send the arrow
+    /// keys (up and down) rather than scroll the history, unless the program
+    /// tracks the mouse.
+    alternate_scroll: bool = false,
+    /// Mode 2026: the program is drawing a frame; hold the painting until it
+    /// resets the mode, so a half-drawn frame is never shown. A front end
+    /// should paint anyway after a short while (xterm-likes use about
+    /// 150 ms), since a program that dies mid-frame never resets it.
+    synchronized_output: bool = false,
 
-    // Title and bell
+    // Title, working directory and bell
     /// The window title's bytes (OSC 0 and 2), `title_length` of them.
     title_bytes: [max_title]u8 = @splat(0),
     /// How many of `title_bytes` hold the title.
     title_length: usize = 0,
+    /// The working directory's bytes (OSC 7), `working_directory_length` of them.
+    working_directory_bytes: [max_working_directory]u8 = @splat(0),
+    /// How many of `working_directory_bytes` hold the working directory.
+    working_directory_length: usize = 0,
     /// How many bells (BEL) have rung.
     bell_count: u32 = 0,
 
@@ -469,6 +626,7 @@ pub const VtScreen = struct {
         self.styles = styles;
         self.other_cells = other_cells;
         self.other_styles = other_styles;
+        if (width > self.columns) self.tab_stops.resetFrom(self.columns);
         self.columns = width;
         self.rows = height;
         self.cursor_row = @min(self.cursor_row, height - 1);
@@ -557,6 +715,18 @@ pub const VtScreen = struct {
     /// - Returns: the title, empty when none was set; borrowed like `line`.
     pub fn title(self: *const Self) []const u8 {
         return self.title_bytes[0..self.title_length];
+    }
+
+    /// The working directory the program last reported (OSC 7), as it sent
+    /// it: a `file://host/path` URL, percent-encoded, for the consumer to parse.
+    /// Any program can claim any directory (a file being `cat`ed, a shell on
+    /// another machine), so check that its host is this one before acting on
+    /// it, such as opening a new tab there.
+    ///
+    /// - `self`: the screen.
+    /// - Returns: the URL, empty when none was reported; borrowed like `line`.
+    pub fn workingDirectory(self: *const Self) []const u8 {
+        return self.working_directory_bytes[0..self.working_directory_length];
     }
 
     /// The replies queued for the program (`.terminal` only): the answers to
@@ -705,8 +875,11 @@ pub const VtScreen = struct {
                 if (self.cursor_column > 0) self.cursor_column -= 1;
             },
             .tab => self.tab(),
+            .shiftOut => self.shift_out = true,
+            .shiftIn => self.shift_out = false,
             .csi => |csi| self.applyCsi(csi),
             .escape => |final| self.applyEscape(final),
+            .intermediateEscape => |escape| self.applyIntermediateEscape(escape),
             .bell => self.bell_count +%= 1,
             .osc => |osc| self.applyOsc(osc),
         }
@@ -783,12 +956,15 @@ pub const VtScreen = struct {
         return byte & 0xc0 == 0x80;
     }
 
-    /// Writes one character at the cursor, in the pen's rendition, and advances it.
+    /// Writes one character at the cursor, in the pen's rendition and the
+    /// character set in use, and advances it; in insert mode the rest of the
+    /// row moves right to make room.
     ///
     /// - `self`: the screen to write on.
-    /// - `codepoint`: the character to write.
+    /// - `printed`: the character to write, as the program sent it.
     /// - Returns: nothing.
-    fn putCodepoint(self: *Self, codepoint: u21) void {
+    fn putCodepoint(self: *Self, printed: u21) void {
+        const codepoint = self.charsets[@intFromBool(self.shift_out)].map(printed);
         // A capture gives every character one column: wrong for double-width
         // ranges, right for the Latin text, box drawing and symbols a CLI
         // actually emits. A terminal counts as the program does.
@@ -815,6 +991,7 @@ pub const VtScreen = struct {
             }
         }
 
+        if (self.insert_mode) self.insertCharacters(width);
         const index = @as(usize, self.cursor_row) * self.columns + self.cursor_column;
         if (terminal) {
             const row = self.cursorRow();
@@ -828,7 +1005,7 @@ pub const VtScreen = struct {
             self.styles[index + 1] = self.pen;
         }
         self.cursor_column += width;
-        self.last_printed = codepoint;
+        self.last_printed = printed;
     }
 
     /// Blanks both halves of a double-width character that straddles a
@@ -885,13 +1062,20 @@ pub const VtScreen = struct {
         self.cursor_column = @min(self.cursor_column, self.columns - 1);
     }
 
-    /// Advances the cursor to the next tab stop.
+    /// Advances the cursor to the next tab stop, or the last column.
     ///
     /// - `self`: the screen to move on.
     /// - Returns: nothing.
     fn tab(self: *Self) void {
-        const next = (self.cursor_column / tab_width + 1) * tab_width;
-        self.cursor_column = @min(next, self.columns - 1);
+        self.cursor_column = self.tab_stops.next(self.cursor_column, self.columns);
+    }
+
+    /// Moves the cursor back to the previous tab stop, or the first column (CBT).
+    ///
+    /// - `self`: the screen to move on.
+    fn backTab(self: *Self) void {
+        self.leaveWrap();
+        self.cursor_column = self.tab_stops.previous(self.cursor_column);
     }
 
     /// Scrolls rows `top` through `bottom` by `count`, blanking the rows that
@@ -1011,6 +1195,8 @@ pub const VtScreen = struct {
                 self.cursor_column = 0;
                 self.lineFeed();
             },
+            // HTS: a tab stop at the cursor's column.
+            'H' => self.tab_stops.setAt(@min(self.cursor_column, self.columns - 1), true),
             // DECKPAM / DECKPNM: the keypad's application mode.
             '=' => self.application_keypad = true,
             '>' => self.application_keypad = false,
@@ -1018,7 +1204,22 @@ pub const VtScreen = struct {
         }
     }
 
-    /// Saves the cursor, the pen and the origin and autowrap modes (DECSC).
+    /// Applies an escape with an intermediate byte: of those, only the G0
+    /// and G1 character-set designations (`ESC ( F`, `ESC ) F`).
+    ///
+    /// - `self`: the screen to act on.
+    /// - `escape`: the decoded escape.
+    /// - Returns: nothing; unrecognised escapes are ignored.
+    fn applyIntermediateEscape(self: *Self, escape: mod.VtIntermediateEscape) void {
+        switch (escape.intermediate) {
+            '(' => self.charsets[0] = CharacterSet.fromFinal(escape.final),
+            ')' => self.charsets[1] = CharacterSet.fromFinal(escape.final),
+            else => {},
+        }
+    }
+
+    /// Saves the cursor, the pen, the origin and autowrap modes and the
+    /// character sets (DECSC).
     ///
     /// - `self`: the screen.
     fn saveCursor(self: *Self) void {
@@ -1028,11 +1229,13 @@ pub const VtScreen = struct {
             .pen = self.pen,
             .origin_mode = self.origin_mode,
             .autowrap = self.autowrap,
+            .charsets = self.charsets,
+            .shift_out = self.shift_out,
         };
     }
 
-    /// Restores what DECSC saved (DECRC): the cursor, the pen and the origin
-    /// and autowrap modes.
+    /// Restores what DECSC saved (DECRC): the cursor, the pen, the origin
+    /// and autowrap modes and the character sets.
     ///
     /// - `self`: the screen.
     fn restoreCursor(self: *Self) void {
@@ -1041,31 +1244,52 @@ pub const VtScreen = struct {
         self.pen = self.saved.pen;
         self.origin_mode = self.saved.origin_mode;
         self.autowrap = self.saved.autowrap;
+        self.charsets = self.saved.charsets;
+        self.shift_out = self.saved.shift_out;
     }
 
-    /// Puts the screen back as it started (RIS), in either mode: the main
-    /// screen, blank, the default pen, the saved cursors, the modes and the
-    /// scroll region. The history and title stay.
+    /// Puts the modes a program edits with back (DECSTR, `ESC[!p`), leaving
+    /// the text and the cursor where they are: the default pen and saved
+    /// cursor, the whole screen as the scroll region, origin mode off,
+    /// autowrap on, insert mode off, ASCII, the cursor and keypad keys' normal
+    /// mode, and the cursor shown.
     ///
     /// - `self`: the screen.
-    fn reset(self: *Self) void {
-        self.leaveAlternate(false);
+    fn softReset(self: *Self) void {
         self.pen = .{};
-        self.clear();
         self.saved = .{};
-        self.other_saved = .{};
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.origin_mode = false;
         self.autowrap = true;
+        self.insert_mode = false;
+        self.charsets = @splat(.ascii);
+        self.shift_out = false;
         self.application_cursor = false;
         self.application_keypad = false;
         self.cursor_visible = true;
+    }
+
+    /// Puts the screen back as it started (RIS), in either mode: the main
+    /// screen, blank, what a soft reset puts back, the other screen's saved
+    /// cursor, the tab stops and every other mode. The history, title and
+    /// working directory stay.
+    ///
+    /// - `self`: the screen.
+    fn reset(self: *Self) void {
+        self.leaveAlternate(false);
+        self.softReset();
+        self.clear();
+        self.other_saved = .{};
+        self.tab_stops = .{};
         self.cursor_shape = .block;
         self.bracketed_paste = false;
         self.mouse_tracking = .off;
         self.mouse_sgr = false;
         self.focus_reporting = false;
+        self.reverse_video = false;
+        self.alternate_scroll = false;
+        self.synchronized_output = false;
     }
 
     /// Applies an OSC: the window title, and on a terminal the colour queries.
@@ -1075,7 +1299,8 @@ pub const VtScreen = struct {
     fn applyOsc(self: *Self, osc: mod.VtOsc) void {
         const command = osc.command orelse return;
         switch (command) {
-            0, 2 => self.setTitle(osc.payload),
+            0, 2 => self.title_length = keepText(&self.title_bytes, osc.payload),
+            7 => self.working_directory_length = keepText(&self.working_directory_bytes, osc.payload),
             10, 11, 12 => if (self.isTerminal() and std.mem.eql(u8, osc.payload, "?")) {
                 const color = if (command == 11) self.reply_background else self.reply_foreground;
                 // Each channel twice: `rgb:` takes 16-bit components.
@@ -1085,32 +1310,34 @@ pub const VtScreen = struct {
         }
     }
 
-    /// Keeps a window title, safe to show as one: valid UTF-8 without
-    /// control characters, cut to `max_title` bytes at a character boundary.
+    /// Keeps text a program sent to be shown (a window title, a working
+    /// directory), safe to show: valid UTF-8 without control characters, cut
+    /// at a character boundary to fit.
     ///
-    /// - `self`: the screen.
-    /// - `text`: the title.
-    fn setTitle(self: *Self, text: []const u8) void {
+    /// - `kept`: where it is kept; its length is the most kept.
+    /// - `text`: the text as sent.
+    /// - Returns: how many bytes of `kept` hold it.
+    fn keepText(kept: []u8, text: []const u8) usize {
         var length: usize = 0;
         var index: usize = 0;
         while (index < text.len) {
-            const character = titleCharacter(text[index..]);
+            const character = keptCharacter(text[index..]);
             index += character.consumed;
-            if (length + character.bytes.len > max_title) break;
-            @memcpy(self.title_bytes[length..][0..character.bytes.len], character.bytes);
+            if (length + character.bytes.len > kept.len) break;
+            @memcpy(kept[length..][0..character.bytes.len], character.bytes);
             length += character.bytes.len;
         }
-        self.title_length = length;
+        return length;
     }
 
-    /// Reads the next character of a title, as it is to be kept.
+    /// Reads the next character of a title or working directory, as it is to be kept.
     ///
-    /// - `text`: the rest of the title; not empty.
+    /// - `text`: the rest of the text; not empty.
     /// - Returns: the bytes it consumed, and what is kept of them: the
     ///   character, nothing for a control (C0, DEL, C1), or U+FFFD for a
     ///   byte that does not start a valid UTF-8 character.
-    fn titleCharacter(text: []const u8) TitleCharacter {
-        const invalid: TitleCharacter = .{ .consumed = 1, .bytes = "\u{fffd}" };
+    fn keptCharacter(text: []const u8) KeptCharacter {
+        const invalid: KeptCharacter = .{ .consumed = 1, .bytes = "\u{fffd}" };
         const size = std.unicode.utf8ByteSequenceLength(text[0]) catch return invalid;
         if (size > text.len) return invalid;
         const codepoint = std.unicode.utf8Decode(text[0..size]) catch return invalid;
@@ -1143,9 +1370,24 @@ pub const VtScreen = struct {
     fn applyCsi(self: *Self, csi: mod.VtCsi) void {
         // A sequence with an intermediate byte is another operation than the
         // same final byte without one (`CSI Ps SP @` shifts the screen left);
-        // of those only the cursor's shape (`CSI Ps SP q`) is kept.
+        // of those only the cursor's shape, the mode queries and the soft
+        // reset are kept.
         if (csi.intermediate) |intermediate| {
-            if (intermediate == ' ' and csi.final == 'q' and csi.private == null) self.cursor_shape = mod.VtCursorShape.fromParam(csi.rawParam(0, 0));
+            switch (intermediate) {
+                // DECSCUSR: the cursor's shape.
+                ' ' => if (csi.final == 'q' and csi.private == null) {
+                    self.cursor_shape = mod.VtCursorShape.fromParam(csi.rawParam(0, 0));
+                },
+                // DECRQM: whether an ANSI or DEC private mode is set.
+                '$' => if (csi.final == 'p' and self.isTerminal()) {
+                    if (csi.private) |private| {
+                        if (private == '?') self.reportMode(csi.rawParam(0, 0), true);
+                    } else self.reportMode(csi.rawParam(0, 0), false);
+                },
+                // DECSTR: a soft reset.
+                '!' => if (csi.final == 'p' and csi.private == null) self.softReset(),
+                else => {},
+            }
             return;
         }
         // Private sequences set modes — cursor visibility, bracketed paste,
@@ -1157,8 +1399,13 @@ pub const VtScreen = struct {
                     'l' => for (csi.params) |mode| self.setPrivateMode(mode, false),
                     else => {},
                 },
-                // DA2: a VT220-class terminal, firmware 10.
-                '>' => if (csi.final == 'c' and self.isTerminal()) self.reply("\x1b[>1;10;0c", .{}),
+                '>' => if (self.isTerminal()) switch (csi.final) {
+                    // DA2: a VT220-class terminal, firmware 10.
+                    'c' => self.reply("\x1b[>1;10;0c", .{}),
+                    // XTVERSION: the terminal's name and version.
+                    'q' => if (csi.rawParam(0, 0) == 0) self.reply("\x1bP>|zigtty({s})\x1b\\", .{config.version}),
+                    else => {},
+                },
                 else => {},
             }
             return;
@@ -1230,6 +1477,8 @@ pub const VtScreen = struct {
             'n' => if (terminal) self.reportStatus(csi.rawParam(0, 0)),
             // DA1: a VT100 with advanced video.
             'c' => if (terminal and csi.rawParam(0, 0) == 0) self.reply("\x1b[?1;2c", .{}),
+            // XTWINOPS 18: the text area's size, in characters.
+            't' => if (terminal and csi.rawParam(0, 0) == 18) self.reply("\x1b[8;{d};{d}t", .{ self.rows, self.columns }),
             // DECSTBM: the scroll region.
             'r' => if (terminal) self.setScrollRegion(csi),
             // SCOSC / SCORC: save and restore the cursor.
@@ -1241,6 +1490,24 @@ pub const VtScreen = struct {
                 const count = @min(csi.param(0, 1), self.repeatRoom(character));
                 for (0..count) |_| self.putCodepoint(character);
             },
+            // CHT / CBT: forward or back by tab stops.
+            'I' => for (0..csi.param(0, 1)) |_| {
+                if (self.cursor_column + 1 >= self.columns) break;
+                self.tab();
+            },
+            'Z' => for (0..csi.param(0, 1)) |_| {
+                if (self.cursor_column == 0) break;
+                self.backTab();
+            },
+            // TBC: clear the stop at the cursor (0), or every stop (3).
+            'g' => switch (csi.rawParam(0, 0)) {
+                0 => self.tab_stops.setAt(@min(self.cursor_column, self.columns - 1), false),
+                3 => self.tab_stops.clearAll(),
+                else => {},
+            },
+            // SM / RM: the ANSI modes, of which only IRM (4) is kept.
+            'h' => for (csi.params) |mode| self.setMode(mode, true),
+            'l' => for (csi.params) |mode| self.setMode(mode, false),
             // The rest set modes this grid does not carry.
             else => {},
         }
@@ -1278,6 +1545,65 @@ pub const VtScreen = struct {
         return @min(row, self.rows - 1);
     }
 
+    /// Answers a mode query (DECRQM) with the mode's state: 1 set, 2 reset,
+    /// 0 a mode this screen does not know.
+    ///
+    /// - `self`: the screen.
+    /// - `mode`: the mode's number.
+    /// - `private`: true for a DEC private mode (`ESC[?n$p`), false for an ANSI one.
+    fn reportMode(self: *Self, mode: u16, private: bool) void {
+        const set = if (private) self.privateModeSet(mode) else self.modeSet(mode);
+        const state: u8 = if (set) |on| (if (on) 1 else 2) else 0;
+        if (private) self.reply("\x1b[?{d};{d}$y", .{ mode, state }) else self.reply("\x1b[{d};{d}$y", .{ mode, state });
+    }
+
+    /// Whether an ANSI mode is set.
+    ///
+    /// - `self`: the screen.
+    /// - `mode`: the mode's number.
+    /// - Returns: its state, or null for a mode this screen does not know.
+    fn modeSet(self: *const Self, mode: u16) ?bool {
+        return switch (mode) {
+            4 => self.insert_mode,
+            else => null,
+        };
+    }
+
+    /// Whether a DEC private mode is set.
+    ///
+    /// - `self`: the screen.
+    /// - `mode`: the mode's number.
+    /// - Returns: its state, or null for a mode this screen does not know.
+    fn privateModeSet(self: *const Self, mode: u16) ?bool {
+        return switch (mode) {
+            1 => self.application_cursor,
+            5 => self.reverse_video,
+            6 => self.origin_mode,
+            7 => self.autowrap,
+            25 => self.cursor_visible,
+            9, 1000, 1002, 1003 => self.mouse_tracking == mod.VtMouseTracking.fromMode(mode).?,
+            1004 => self.focus_reporting,
+            1006 => self.mouse_sgr,
+            1007 => self.alternate_scroll,
+            47, 1047, 1049 => self.alternate,
+            2004 => self.bracketed_paste,
+            2026 => self.synchronized_output,
+            else => null,
+        };
+    }
+
+    /// Sets or resets one ANSI mode (`ESC[n h` / `l`).
+    ///
+    /// - `self`: the screen.
+    /// - `mode`: the mode's number.
+    /// - `on`: true to set it.
+    fn setMode(self: *Self, mode: u16, on: bool) void {
+        switch (mode) {
+            4 => self.insert_mode = on,
+            else => {},
+        }
+    }
+
     /// Sets or resets one DEC private mode (`ESC[?n h` / `l`).
     ///
     /// - `self`: the screen.
@@ -1297,9 +1623,12 @@ pub const VtScreen = struct {
             },
             25 => self.cursor_visible = on,
             9, 1000, 1002, 1003 => self.mouse_tracking = if (on) mod.VtMouseTracking.fromMode(mode).? else .off,
+            5 => self.reverse_video = on,
             1004 => self.focus_reporting = on,
             1006 => self.mouse_sgr = on,
+            1007 => self.alternate_scroll = on,
             2004 => self.bracketed_paste = on,
+            2026 => self.synchronized_output = on,
             // The alternate screen: 47 switches, 1047 also clears it on the
             // way out, 1049 also saves the cursor and clears it on the way in.
             47, 1047 => if (terminal) {
@@ -2302,4 +2631,254 @@ test "REP stops at the bottom margin rather than scroll" {
     defer unwrapped.deinit();
     try unwrapped.write("\x1b[?7la\x1b[50b");
     try std.testing.expectEqual(@as(u16, 0), unwrapped.cursor_row);
+}
+
+test "DEC Special Graphics draws an ncurses box as lines" {
+    const allocator = std.testing.allocator;
+    // smacs / rmacs, as xterm's terminfo has them.
+    const text = try renderAfterOwned(allocator, 10, 3, "\x1b(0lqqk\x1b(B\r\n\x1b(0x\x1b(Bab\x1b(0x\x1b(B\r\n\x1b(0mqqj\x1b(B ok");
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("┌──┐\n│ab│\n└──┘ ok", text);
+}
+
+test "SO and SI switch between G0 and G1" {
+    const allocator = std.testing.allocator;
+    // The linux and screen terminfo entries: G1 designated once, shifted in and out.
+    const text = try renderAfterOwned(allocator, 10, 1, "\x1b)0a\x0eqx\x0fq#\x1b(A#");
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("a─│q#£", text);
+}
+
+test "DECSC keeps the character sets, and RIS puts ASCII back" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 2);
+    defer screen.deinit();
+    try screen.write("\x1b(0\x1b7\x1b(Bq\x1b8q\x1bcq");
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("q", text);
+    try std.testing.expectEqual(@as(u21, 'q'), screen.cells[0]);
+
+    try screen.write("\x1b(0\x1b7\x1b(Bq\x1b8q");
+    try std.testing.expectEqual(@as(u21, 'q'), screen.cells[0]);
+    try std.testing.expectEqual(@as(u21, 0x2500), screen.cells[1]);
+}
+
+test "REP repeats a line-drawing character as drawn" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 1);
+    defer screen.deinit();
+    try screen.write("\x1b(0q\x1b[3b");
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("────", text);
+}
+
+test "insert mode pushes the rest of the row right" {
+    const allocator = std.testing.allocator;
+    const text = try renderAfterOwned(allocator, 8, 1, "abcdef\x1b[1;3H\x1b[4hXY\x1b[4lZ");
+    defer allocator.free(text);
+    // XY go in before `c`; Z replaces it again once the mode is off; `f` and
+    // `e` are pushed off the end.
+    try std.testing.expectEqualStrings("abXYZdef", text);
+}
+
+test "insert mode keeps a wide character whole or not at all" {
+    const allocator = std.testing.allocator;
+    var whole = try terminalScreen(allocator, 6, 1);
+    defer whole.deinit();
+    try whole.write("ab\u{4e2d}cd\x1b[1;1H\x1b[4h\u{4e2d}");
+    const moved = try whole.renderOwned(allocator);
+    defer allocator.free(moved);
+    // The new wide character pushes the old one right; `c` and `d` go off the end.
+    try std.testing.expectEqualStrings("\u{4e2d}ab\u{4e2d}", moved);
+
+    var parted = try terminalScreen(allocator, 5, 1);
+    defer parted.deinit();
+    try parted.write("ab\u{4e2d}c\x1b[1;1H\x1b[4h\u{4e2d}");
+    const dropped = try parted.renderOwned(allocator);
+    defer allocator.free(dropped);
+    // The right edge would part the old one, so both its halves go.
+    try std.testing.expectEqualStrings("\u{4e2d}ab", dropped);
+}
+
+test "RIS turns insert mode off" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 6, 1);
+    defer screen.deinit();
+    try screen.write("\x1b[4h");
+    try std.testing.expect(screen.insert_mode);
+    try screen.write("\x1bc");
+    try std.testing.expect(!screen.insert_mode);
+}
+
+test "tab stops are every eight columns until a program sets its own" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 30, 1);
+    defer screen.deinit();
+    try screen.write("a\tb");
+    try std.testing.expectEqual(@as(u21, 'b'), screen.cells[8]);
+
+    // Clear them all, set stops at columns 3 and 12, and tab twice from the start.
+    try screen.write("\r\x1b[3g\x1b[1;4H\x1bH\x1b[1;13H\x1bH\r\tx\ty\tz");
+    try std.testing.expectEqual(@as(u21, 'x'), screen.cells[3]);
+    try std.testing.expectEqual(@as(u21, 'y'), screen.cells[12]);
+    // Past the last stop, a tab goes to the last column.
+    try std.testing.expectEqual(@as(u21, 'z'), screen.cells[29]);
+
+    // TBC 0 clears the stop under the cursor only.
+    try screen.write("\x1b[1;4H\x1b[g\r\tw");
+    try std.testing.expectEqual(@as(u21, 'w'), screen.cells[12]);
+}
+
+test "CHT and CBT move by tab stops, stopping at the row's ends" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 30, 1);
+    defer screen.deinit();
+    try screen.write("\x1b[2I");
+    try std.testing.expectEqual(@as(u16, 16), screen.cursor_column);
+    try screen.write("\x1b[Z");
+    try std.testing.expectEqual(@as(u16, 8), screen.cursor_column);
+    try screen.write("\x1b[1;12H\x1b[Z");
+    try std.testing.expectEqual(@as(u16, 8), screen.cursor_column);
+    try screen.write("\x1b[9Z");
+    try std.testing.expectEqual(@as(u16, 0), screen.cursor_column);
+    try screen.write("\x1b[9I");
+    try std.testing.expectEqual(@as(u16, 29), screen.cursor_column);
+}
+
+test "a wider screen gains default stops, and RIS puts them all back" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 10, 1);
+    defer screen.deinit();
+    try screen.write("\x1b[3g\x1b[1;3H\x1bH");
+    try screen.resize(30, 1);
+    try screen.write("\r\t");
+    try std.testing.expectEqual(@as(u16, 2), screen.cursor_column);
+    // Column 8 was within the old width, so it stays cleared; 16 is new.
+    try screen.write("\t");
+    try std.testing.expectEqual(@as(u16, 16), screen.cursor_column);
+
+    try screen.write("\x1bc\t");
+    try std.testing.expectEqual(@as(u16, 8), screen.cursor_column);
+}
+
+test "DECSTR puts the editing modes back and leaves the text" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 4);
+    defer screen.deinit();
+    try screen.write("keep\x1b[2;3r\x1b[?6h\x1b[?7l\x1b[4h\x1b(0\x1b[?1h\x1b=\x1b[?25l\x1b[1m\x1b[?2004h\x1b[3g");
+    try screen.write("\x1b[!p");
+    try std.testing.expectEqual(@as(u16, 0), screen.scroll_top);
+    try std.testing.expectEqual(@as(u16, 3), screen.scroll_bottom);
+    try std.testing.expect(!screen.origin_mode and screen.autowrap and !screen.insert_mode);
+    try std.testing.expect(!screen.application_cursor and !screen.application_keypad and screen.cursor_visible);
+    try std.testing.expect(screen.pen.eql(.{}));
+    // What a soft reset leaves: the text, bracketed paste, the tab stops.
+    try std.testing.expect(screen.bracketed_paste);
+    // Origin mode is off, so row 2 is the screen's; the stops were all cleared,
+    // so the tab goes to the last column.
+    try screen.write("\x1b[2;1Hq\tx");
+    const text = try screen.renderOwned(allocator);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("keep\nq        x", text);
+}
+
+test "DECRQM reports a mode as set, reset or unknown" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 2);
+    defer screen.deinit();
+    try screen.write("\x1b[?2026h\x1b[?2026$p\x1b[?2004$p\x1b[?1002h\x1b[?1002$p\x1b[?1000$p\x1b[?9999$p\x1b[4h\x1b[4$p\x1b[20$p");
+    try std.testing.expectEqualStrings("\x1b[?2026;1$y\x1b[?2004;2$y\x1b[?1002;1$y\x1b[?1000;2$y\x1b[?9999;0$y\x1b[4;1$y\x1b[20;0$y", screen.pendingReplies());
+    try std.testing.expect(screen.synchronized_output);
+    try screen.write("\x1b[?2026l");
+    try std.testing.expect(!screen.synchronized_output);
+}
+
+test "XTVERSION and the size report answer on a terminal only" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 80, 24);
+    defer screen.deinit();
+    try screen.write("\x1b[>q\x1b[18t\x1b[14t");
+    const expected = "\x1bP>|zigtty(" ++ config.version ++ ")\x1b\\\x1b[8;24;80t";
+    try std.testing.expectEqualStrings(expected, screen.pendingReplies());
+
+    var capture = try mod.VtScreen.init(allocator, 80, 24);
+    defer capture.deinit();
+    try capture.write("\x1b[>q\x1b[18t\x1b[?25$p");
+    try std.testing.expectEqualStrings("", capture.pendingReplies());
+}
+
+test "OSC 7 keeps the working directory, without its controls" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.init(allocator, 10, 1);
+    defer screen.deinit();
+    try std.testing.expectEqualStrings("", screen.workingDirectory());
+    try screen.write("\x1b]7;file://host/Users/me/my%20dir\x07");
+    try std.testing.expectEqualStrings("file://host/Users/me/my%20dir", screen.workingDirectory());
+    try screen.write("\x1b]7;file://host/a\x01b\x1b\\\x1bc");
+    try std.testing.expectEqualStrings("file://host/ab", screen.workingDirectory());
+}
+
+test "reverse video and alternate scroll are recorded, and RIS clears them" {
+    const allocator = std.testing.allocator;
+    var screen = try terminalScreen(allocator, 10, 1);
+    defer screen.deinit();
+    try screen.write("\x1b[?5h\x1b[?1007h\x1b[?2026h");
+    try std.testing.expect(screen.reverse_video and screen.alternate_scroll and screen.synchronized_output);
+    try screen.write("\x1bc");
+    try std.testing.expect(!screen.reverse_video and !screen.alternate_scroll and !screen.synchronized_output);
+}
+
+/// Whether any of a screen's flags or enum states differ between two
+/// snapshots: the modes, which are all one or the other.
+///
+/// - `before`: the screen as it was.
+/// - `after`: the screen as it is.
+/// - Returns: true when a `bool` or enum field changed.
+fn modeFieldsDiffer(before: *const mod.VtScreen, after: *const mod.VtScreen) bool {
+    const info = @typeInfo(mod.VtScreen).@"struct";
+    inline for (info.field_names, info.field_types) |name, field_type| {
+        switch (@typeInfo(field_type)) {
+            .bool, .@"enum" => if (@field(before, name) != @field(after, name)) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+test "every mode a screen sets, a mode query reports, and no other" {
+    const allocator = std.testing.allocator;
+    var screen = try mod.VtScreen.initWithOptions(allocator, 4, 2, .{ .mode = .terminal });
+    defer screen.deinit();
+    var sequence: [16]u8 = undefined;
+    // Past the highest mode in use (9001, win32 input).
+    for (1..10_000) |number| {
+        const mode: u16 = @intCast(number);
+        for ([_]bool{ true, false }) |private| {
+            // RIS puts every mode back, so each starts from the same screen.
+            try screen.write("\x1bc");
+            const before = screen;
+            const marker = if (private) "?" else "";
+            try screen.write(try std.mem.print(&sequence, "\x1b[{s}{d}h", .{ marker, mode }));
+            const known = if (private) screen.privateModeSet(mode) else screen.modeSet(mode);
+            if (known) |on| {
+                // A mode the query knows is one setting turns on and resetting off.
+                std.testing.expect(on) catch |err| {
+                    log.err("mode {s}{d} reads as reset once set", .{ marker, mode });
+                    return err;
+                };
+                try screen.write(try std.mem.print(&sequence, "\x1b[{s}{d}l", .{ marker, mode }));
+                const off = if (private) screen.privateModeSet(mode) else screen.modeSet(mode);
+                std.testing.expect(!off.?) catch |err| {
+                    log.err("mode {s}{d} reads as set once reset", .{ marker, mode });
+                    return err;
+                };
+            } else if (modeFieldsDiffer(&before, &screen)) {
+                // Setting it changed the screen, but the query calls it unknown.
+                log.err("mode {s}{d} is set but not reported", .{ marker, mode });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
 }

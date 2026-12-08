@@ -79,6 +79,22 @@ pub const SerialOptions = struct {
     line_ending: SerialLineEnding = .cr,
 };
 
+/// What one read that does not wait found.
+const ReadNow = union(enum) {
+    const Self = @This();
+
+    /// Bytes arrived.
+    count: usize,
+    /// Nothing has arrived yet (`EAGAIN`, or a signal).
+    nothing,
+    /// A read of no bytes: the end on a pipe or file, but on a raw tty with
+    /// `VMIN` 0 (macOS and Linux) merely nothing yet, so its meaning depends
+    /// on the caller.
+    empty,
+    /// The device has gone (`EIO`, `ENXIO`): a USB adapter unplugged, the line hung up.
+    gone,
+};
+
 /// A serial device in raw mode: a USB-serial adapter (`/dev/cu.usbserial-*`,
 /// `/dev/ttyUSB0`), a board's bridge, or the tty the system makes for a
 /// paired Bluetooth device (`/dev/cu.*`, `/dev/rfcomm0`). macOS and Linux;
@@ -209,14 +225,24 @@ pub const SerialPort = struct {
         try self.writeAll(rest);
     }
 
-    /// Returns whatever has arrived, without waiting.
+    /// Returns whatever has arrived, without waiting. An empty result means
+    /// nothing has arrived yet, so the end, which `read` reports as 0, is an
+    /// error here: a device that has gone (unplugged, hung up) would otherwise
+    /// read as an idle one forever.
     ///
     /// - `self`: the port.
     /// - `buffer`: where the bytes go.
     /// - Returns: the filled prefix of `buffer`, empty when nothing has arrived;
-    ///   `error.ReadFailed` when the device refuses.
+    ///   `error.EndOfStream` once the device has gone, `error.ReadFailed` when
+    ///   it refuses.
     pub fn readAvailable(self: *const Self, buffer: []u8) ![]u8 {
-        return buffer[0 .. try self.readNow(buffer) orelse 0];
+        return switch (try self.readNow(buffer)) {
+            .count => |count| buffer[0..count],
+            .nothing => buffer[0..0],
+            .gone => error.EndOfStream,
+            // A raw tty reads nothing as no bytes; only a hang-up says it has ended.
+            .empty => if (try self.hungUp()) error.EndOfStream else buffer[0..0],
+        };
     }
 
     /// Reads whatever has arrived, waiting for at least one byte, or for
@@ -231,8 +257,13 @@ pub const SerialPort = struct {
         const timeout: i32 = if (self.read_timeout_ms == 0) -1 else @intCast(@min(self.read_timeout_ms, std.math.maxInt(i32)));
         while (true) {
             if (!try self.wait(std.posix.POLL.IN, timeout)) return error.Timeout;
-            // Ready but empty is a wakeup with nothing to read: wait again.
-            if (try self.readNow(buffer)) |count| return count;
+            switch (try self.readNow(buffer)) {
+                .count => |count| return count,
+                // Ready but nothing is a wakeup with nothing to read: wait again.
+                .nothing => {},
+                // Ready and no bytes is the end, as it is once the device has gone.
+                .empty, .gone => return 0,
+            }
         }
     }
 
@@ -259,9 +290,11 @@ pub const SerialPort = struct {
 
             const wait_ms: i32 = @intCast(@min(@divTrunc(left, std.time.ns_per_ms) + 1, 1000));
             if (!try self.wait(std.posix.POLL.IN, wait_ms)) continue;
-            const count = try self.readNow(buffer[filled..]) orelse continue;
-            if (count == 0) break;
-            filled += count;
+            switch (try self.readNow(buffer[filled..])) {
+                .count => |count| filled += count,
+                .nothing => continue,
+                .empty, .gone => break,
+            }
         }
         return buffer[0..filled];
     }
@@ -359,29 +392,44 @@ pub const SerialPort = struct {
         return .{ .handle = self.handle, .flags = .{ .nonblocking = true } };
     }
 
-    /// Reads once, without waiting.
+    /// Reads what has arrived, without waiting, and says what it found.
     ///
     /// - `self`: the port.
     /// - `buffer`: where the bytes go.
-    /// - Returns: the count (0 at the end), or null when nothing has arrived;
-    ///   `error.ReadFailed` when the device refuses.
-    fn readNow(self: *const Self, buffer: []u8) !?usize {
+    /// - Returns: what the read found; `error.ReadFailed` when the device
+    ///   refuses for any other reason.
+    fn readNow(self: *const Self, buffer: []u8) !ReadNow {
         const rc = std.posix.system.read(self.handle, buffer.ptr, buffer.len);
         switch (std.posix.errno(rc)) {
-            .SUCCESS => return @intCast(rc),
-            .AGAIN, .INTR => return null,
+            .SUCCESS => return if (rc == 0) .empty else .{ .count = @intCast(rc) },
+            .AGAIN, .INTR => return .nothing,
             // The device has gone (a USB adapter unplugged, the line hung
             // up): the end, as a terminal's EIO is in `RawTerminal` and
             // `PosixPty`, not a failure.
             .IO, .NXIO => {
                 log.info("{s} has gone", .{self.path});
-                return 0;
+                return .gone;
             },
             else => |err| {
                 log.warn("could not read {s} [{t}]", .{ self.path, err });
                 return error.ReadFailed;
             },
         }
+    }
+
+    /// Whether the line has hung up, asked of `poll` without waiting. It asks
+    /// for input: macOS reports a tty's `POLLHUP` only alongside `POLLIN`,
+    /// and a raw tty with `VMIN` 0 reads no bytes both idle and hung up.
+    ///
+    /// - `self`: the port.
+    /// - Returns: true on a hang-up or an error on the line; propagates
+    ///   `poll`'s failure.
+    fn hungUp(self: *const Self) !bool {
+        var fds = [_]std.posix.pollfd{.{ .fd = self.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = try std.posix.poll(&fds, 0);
+        // Not `POLLNVAL`: that is a device poll cannot watch (`/dev/null` on
+        // macOS), which says nothing about whether it has gone.
+        return fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR) != 0;
     }
 
     /// Waits until the port is ready for `events`.
@@ -530,8 +578,13 @@ test {
 const Fifo = struct {
     const Self = @This();
 
+    /// libc's `mkfifo` (macOS).
     extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
+    /// Makes a FIFO at a path, readable and writable by its owner only.
+    ///
+    /// - `path`: where to make it.
+    /// - Returns: nothing; `error.MakeFifoFailed` when it cannot be made.
     fn make(path: [:0]const u8) !void {
         switch (builtin.os.tag) {
             .linux => if (std.os.linux.errno(std.os.linux.mknod(path, std.os.linux.S.IFIFO | 0o600, 0)) != .SUCCESS) return error.MakeFifoFailed,
@@ -539,6 +592,103 @@ const Fifo = struct {
         }
     }
 };
+
+/// A pseudo-terminal pair standing in for a serial line whose far end can
+/// hang up: the slave is opened as a `SerialPort`, and closing the master
+/// hangs it up, as unplugging a USB adapter does. Opened here, not through
+/// `PosixPty`, since `serial/` depends on no `pty/`.
+const PtyPair = struct {
+    const Self = @This();
+
+    /// The master side, the line's far end; -1 once hung up.
+    master: std.posix.fd_t,
+    /// The slave's path, NUL-terminated in `path_buffer`.
+    path: [:0]const u8,
+    /// Storage for `path`.
+    path_buffer: [128]u8 = undefined,
+
+    /// libc's `grantpt` (macOS): gives the slave to the caller.
+    extern "c" fn grantpt(fd: c_int) c_int;
+    /// libc's `unlockpt` (macOS): lets the slave be opened.
+    extern "c" fn unlockpt(fd: c_int) c_int;
+    /// libc's `ptsname_r` (macOS): the slave's path.
+    extern "c" fn ptsname_r(fd: c_int, buffer: [*]u8, length: usize) c_int;
+
+    /// Opens a master and names its slave; `self` must stay put after.
+    ///
+    /// - `self`: the pair.
+    /// - Returns: nothing; `error.SkipZigTest` where no pseudo-terminal can be
+    ///   had, and propagates formatting failure.
+    fn open(self: *Self) !void {
+        switch (builtin.os.tag) {
+            .linux => {
+                const linux = std.os.linux;
+                const rc = linux.openat(linux.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
+                if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+                self.master = @intCast(rc);
+                var unlock: c_int = 0;
+                var number: c_uint = 0;
+                if (linux.errno(linux.ioctl(self.master, linux.T.IOCSPTLCK, @intFromPtr(&unlock))) != .SUCCESS) return error.SkipZigTest;
+                if (linux.errno(linux.ioctl(self.master, linux.T.IOCGPTN, @intFromPtr(&number))) != .SUCCESS) return error.SkipZigTest;
+                self.path = try std.mem.printSentinel(&self.path_buffer, "/dev/pts/{d}", .{number}, 0);
+            },
+            else => {
+                const rc = std.posix.system.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, @as(std.posix.mode_t, 0));
+                if (std.posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+                self.master = @intCast(rc);
+                if (grantpt(self.master) != 0 or unlockpt(self.master) != 0) return error.SkipZigTest;
+                if (ptsname_r(self.master, &self.path_buffer, self.path_buffer.len) != 0) return error.SkipZigTest;
+                self.path = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&self.path_buffer)), 0);
+            },
+        }
+    }
+
+    /// Writes to the line from the far end.
+    ///
+    /// - `self`: the pair.
+    /// - `bytes`: what the far end sends.
+    fn write(self: *const Self, bytes: []const u8) void {
+        _ = std.posix.system.write(self.master, bytes.ptr, bytes.len);
+    }
+
+    /// Hangs the line up.
+    ///
+    /// - `self`: the pair.
+    fn hangUp(self: *Self) void {
+        _ = std.posix.system.close(self.master);
+        self.master = -1;
+    }
+};
+
+test "a serial port whose line hangs up stops reading as idle" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var pair: PtyPair = .{ .master = -1, .path = "" };
+    // Before `open`: it can fail after opening the master.
+    defer if (pair.master >= 0) pair.hangUp();
+    try pair.open();
+
+    var port = try mod.SerialPort.init(std.testing.io, pair.path, .{});
+    defer port.deinit();
+
+    // Idle: nothing yet, not the end.
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), (try port.readAvailable(&buffer)).len);
+
+    // Bytes from the far end arrive.
+    pair.write("ok");
+    var got: []u8 = &.{};
+    var tries: usize = 0;
+    while (got.len == 0 and tries < 200) : (tries += 1) {
+        got = try port.readAvailable(&buffer);
+        if (got.len == 0) try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqualStrings("ok", got);
+
+    // Hung up: the end, where it used to read as nothing forever.
+    pair.hangUp();
+    try std.testing.expectError(error.EndOfStream, port.readAvailable(&buffer));
+}
 
 test "a serial port names the standard rates, and macOS needs its ioctl past 230400" {
     try std.testing.expect(mod.SerialPort.standardSpeed(9600) != null);

@@ -31,12 +31,13 @@ const VtDecoderState = enum {
 /// Feed it whatever chunks arrive, including ones that split a sequence in
 /// half; the decoder resumes correctly across calls.
 ///
-/// Some sequences are consumed whole and reported as nothing, since they
-/// carry no text and no screen operation: escapes with an intermediate byte
-/// (`ESC ( B`, a character-set designation, which `tput sgr0` sends), and the
-/// DCS, SOS, PM and APC strings (`ESC P` … `ESC \`: terminal queries,
-/// graphics). A CSI parameter's colon sub-parameters (`ESC[4:3m`,
-/// `ESC[38:2:255:0:0m`) are dropped: the parameter before them is kept.
+/// An escape with an intermediate byte (`ESC ( 0`, a character-set
+/// designation) is reported with its first intermediate and its final byte;
+/// SO and SI, which pick the character set, are reported too. The DCS, SOS,
+/// PM and APC strings (`ESC P` … `ESC \`: terminal queries, graphics) are
+/// consumed whole and reported as nothing. A CSI parameter's colon
+/// sub-parameters (`ESC[4:3m`, `ESC[38:2:255:0:0m`) are dropped: the
+/// parameter before them is kept.
 ///
 /// Allocation-free. Events borrow their bytes and are valid only for the
 /// duration of the callback, so anything retained must be copied.
@@ -115,7 +116,10 @@ pub const VtDecoder = struct {
                         'P', 'X', '^', '_' => self.state = .string,
                         // A second ESC starts the sequence over.
                         0x1b => {},
-                        ' '...'/' => self.state = .escapeIntermediate,
+                        ' '...'/' => |byte| {
+                            self.intermediate = byte;
+                            self.state = .escapeIntermediate;
+                        },
                         else => |byte| {
                             self.state = .ground;
                             try emit(context, .{ .escape = byte });
@@ -125,11 +129,15 @@ pub const VtDecoder = struct {
                 },
                 .escapeIntermediate => {
                     switch (bytes[index]) {
-                        // More intermediates.
+                        // More intermediates: the first names the function.
                         ' '...'/' => {},
                         0x1b => self.state = .escape,
-                        // The final byte, or a malformed sequence: either way
-                        // it ends here, and its last byte is not text.
+                        '0'...'~' => |byte| {
+                            self.state = .ground;
+                            try emit(context, .{ .intermediateEscape = try mod.VtIntermediateEscape.init(self.intermediate.?, byte) });
+                        },
+                        // A malformed sequence ends here, and its last byte
+                        // is not text.
                         else => self.state = .ground,
                     }
                     index += 1;
@@ -227,6 +235,8 @@ pub const VtDecoder = struct {
             0x08 => try emit(context, .backspace),
             '\t' => try emit(context, .tab),
             0x07 => try emit(context, .bell),
+            0x0e => try emit(context, .shiftOut),
+            0x0f => try emit(context, .shiftIn),
             // Every other C0 byte is dropped: nothing downstream can use it and
             // passing it through would corrupt the text.
             else => {},
@@ -423,7 +433,10 @@ const TestRecorder = struct {
             .backspace => try self.allocator.dupe(u8, "bs"),
             .tab => try self.allocator.dupe(u8, "tab"),
             .bell => try self.allocator.dupe(u8, "bell"),
+            .shiftOut => try self.allocator.dupe(u8, "so"),
+            .shiftIn => try self.allocator.dupe(u8, "si"),
             .escape => |byte| try self.allocator.print("esc:{c}", .{byte}),
+            .intermediateEscape => |escape| try self.allocator.print("esc:{c}{c}", .{ escape.intermediate, escape.final }),
             .osc => |osc| try self.allocator.print("osc:{?d}:{s}", .{ osc.command, osc.payload }),
             .csi => |csi| blk: {
                 var buffer: std.Io.Writer.Allocating = .init(self.allocator);
@@ -593,11 +606,17 @@ test "a malformed sequence costs one sequence, not the stream" {
     try std.testing.expectEqualStrings("text:mrecovered", result);
 }
 
-test "a character-set designation is consumed whole" {
+test "an escape with an intermediate byte decodes whole, as itself" {
     // `tput sgr0` for xterm: its `B` must not surface as text.
-    const result = try traceOwned(std.testing.allocator, "\x1b(B\x1b[mhello\x1b#8x");
+    const result = try traceOwned(std.testing.allocator, "\x1b(B\x1b[mhello\x1b#8x\x1b$(Cy");
     defer std.testing.allocator.free(result);
-    try std.testing.expectEqualStrings("csi:m text:hellox", result);
+    try std.testing.expectEqualStrings("esc:(B csi:m text:hello esc:#8 text:x esc:$C text:y", result);
+}
+
+test "shift out and shift in decode to their own events" {
+    const result = try traceOwned(std.testing.allocator, "\x1b)0a\x0eq\x0fb");
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("esc:)0 text:a so text:q si text:b", result);
 }
 
 test "colon sub-parameters keep the parameter before them" {
@@ -625,7 +644,7 @@ test "split sequences of every kind decode identically" {
     const split = try traceByteByByteOwned(std.testing.allocator, input);
     defer std.testing.allocator.free(split);
     try std.testing.expectEqualStrings(whole, split);
-    try std.testing.expectEqualStrings("text:ab csi:m:4 text:cd osc:0:t text:e", whole);
+    try std.testing.expectEqualStrings("text:a esc:(B text:b csi:m:4 text:cd osc:0:t text:e", whole);
 }
 
 test "UTF-8 passes through untouched" {
